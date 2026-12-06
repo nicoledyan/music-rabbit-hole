@@ -1,4 +1,4 @@
-import { trackLink } from '../src/trackLinks';
+import { trackLink } from '../src/trackLinks.js';
 import type { Branch, Kind, Links, Music, Pick, Refinement, Service } from '../src/music';
 
 const musicBrainz = 'https://musicbrainz.org/ws/2/';
