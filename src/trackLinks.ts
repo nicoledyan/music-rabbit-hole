@@ -49,6 +49,12 @@ export function embedFor(service: Service, direct: string): string | undefined {
   switch (service) {
     case 'Spotify':
       return 'https://open.spotify.com/embed/track/' + url.pathname.split('/').filter(Boolean).at(-1);
+    case 'Apple Music': {
+      const embed = new URL(url.pathname, 'https://embed.music.apple.com');
+      const song = url.searchParams.get('i');
+      if (song) embed.searchParams.set('i', song);
+      return embed.href;
+    }
     case 'SoundCloud':
       return 'https://w.soundcloud.com/player/?' + new URLSearchParams({ url: url.href, auto_play: 'false' });
     case 'YouTube':

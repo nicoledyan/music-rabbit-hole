@@ -1,0 +1,17 @@
+export function Icon({ type }: { type: 'arrow' | 'search' | 'headphones' | 'shuffle' | 'play' | 'close' | 'plus' | 'check' | 'up' | 'down' }) {
+  const paths = {
+    arrow: 'M4 10h12m-5-5 5 5-5 5',
+    search: 'M14 14l4 4M15 8.5A6.5 6.5 0 1 1 2 8.5a6.5 6.5 0 0 1 13 0Z',
+    play: 'M7 4.5 16 10l-9 5.5Z',
+    close: 'm5 5 10 10M15 5 5 15',
+    plus: 'M4 10h12M10 4v12',
+    check: 'm4 10 4 4 8-8',
+    up: 'M10 16V4m-5 5 5-5 5 5',
+    down: 'M10 4v12m-5-5 5 5 5-5',
+    shuffle: 'M3 5h2c4 0 6 10 10 10h2m-3-3 3 3-3 3M3 15h2c1.4 0 2.7-1.5 3.8-3.5m2.5-3C12.5 6.5 13.5 5 15 5h2m-3-3 3 3-3 3',
+    headphones: 'M3 11v-1a7 7 0 0 1 14 0v1M3 11h3v6H4a1 1 0 0 1-1-1Zm14 0h-3v6h2a1 1 0 0 0 1-1Z',
+  };
+  return <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+    <path d={paths[type]} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>;
+}

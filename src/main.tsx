@@ -6,9 +6,10 @@ import '@fontsource/barlow-condensed/latin-800.css';
 import '@fontsource/instrument-sans/latin-400.css';
 import '@fontsource/instrument-sans/latin-600.css';
 import './style.css';
+import { Icon } from './icon';
 import { Rabbit } from './rabbit';
 import { cleanTrackLinks } from './trackLinks';
-import { PlaylistDialog, playlistLimit, readPlaylist, storePlaylist, type PlaylistView, type SavedTrack } from './playlist';
+import { PlaylistDialog, SaveTrackButton, playlistLimit, readPlaylist, storePlaylist, type PlaylistView, type SavedTrack } from './playlist';
 import { shareTrailLimit, trailFromHash, urlForTrail, type Branch, type Kind, type Links, type Music, type Pick, type Refinement } from './music';
 
 async function api<T>(params: Record<string, string>, signal?: AbortSignal, method = 'GET'): Promise<T> {
@@ -16,19 +17,6 @@ async function api<T>(params: Record<string, string>, signal?: AbortSignal, meth
   const data = await response.json();
   if (!response.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Try again.'), { status: response.status });
   return data as T;
-}
-
-function Icon({ type }: { type: 'arrow' | 'external' | 'search' | 'headphones' | 'shuffle' }) {
-  const paths = {
-    arrow: 'M4 10h12m-5-5 5 5-5 5',
-    external: 'M6 14 14 6M6 6h8v8',
-    search: 'M14 14l4 4M15 8.5A6.5 6.5 0 1 1 2 8.5a6.5 6.5 0 0 1 13 0Z',
-    shuffle: 'M3 5h2c4 0 6 10 10 10h2m-3-3 3 3-3 3M3 15h2c1.4 0 2.7-1.5 3.8-3.5m2.5-3C12.5 6.5 13.5 5 15 5h2m-3-3 3 3-3 3',
-    headphones: 'M3 11v-1a7 7 0 0 1 14 0v1M3 11h3v6H4a1 1 0 0 1-1-1Zm14 0h-3v6h2a1 1 0 0 0 1-1Z',
-  };
-  return <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-    <path d={paths[type]} stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>;
 }
 
 const listeningLinks = new Map<string, Promise<Links>>();
@@ -58,119 +46,8 @@ function loadArtistTracks(artist: Music, signal: AbortSignal) {
   return api<Music[]>({ action: 'tracks', kind: 'artist', id: artist.id }, signal);
 }
 
-function Listening({ music, chooseTrack }: { music: Music; chooseTrack?: () => void }) {
-  const [direct, setDirect] = useState<Links>({});
-  const [opened, setOpened] = useState(false);
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const inspected = useRef(false);
-  const menu = useRef<HTMLDetailsElement>(null);
-
-  function show(open: boolean) {
-    setOpened(open);
-    if (open) loadLinks();
-  }
-
-  function loadLinks() {
-    if (inspected.current) return;
-    inspected.current = true;
-    setStatus('loading');
-    void getListeningLinks(music).then(links => {
-      setDirect(links);
-      setStatus('ready');
-    }).catch(() => {
-      inspected.current = false;
-      setStatus('error');
-    });
-  }
-
-  useEffect(() => {
-    if (!opened) return;
-    function outside(event: PointerEvent) {
-      if (menu.current && event.target instanceof Node && !menu.current.contains(event.target)) {
-        menu.current.open = false;
-      }
-    }
-    document.addEventListener('pointerdown', outside);
-    return () => document.removeEventListener('pointerdown', outside);
-  }, [opened]);
-
-  return <details className="listen" ref={menu} onToggle={event => show(event.currentTarget.open)}
-    onKeyDown={event => {
-      if (event.key === 'Escape' && event.currentTarget.open) {
-        event.currentTarget.open = false;
-        event.currentTarget.querySelector('summary')?.focus();
-      }
-    }}>
-    <summary aria-label={'Listen to ' + music.title}><Icon type="headphones" /> Listen</summary>
-    <div className="listen-menu">
-      {chooseTrack && <button type="button" onClick={() => {
-        if (menu.current) menu.current.open = false;
-        chooseTrack();
-      }}>Choose a track</button>}
-      {Object.entries(direct).map(([label, url]) =>
-        <a key={label} href={url} target="_blank" rel="noopener noreferrer">
-          <span>Open in {label}</span><Icon type="external" />
-        </a>
-      )}
-      {status === 'loading' && <p role="status">Checking direct links…</p>}
-      {status === 'error' && <>
-        <p role="status">Couldn’t load links.</p>
-        <button type="button" onClick={loadLinks}>Try again</button>
-      </>}
-      {status === 'ready' && !Object.keys(direct).length && <p role="status">No direct listening links found.</p>}
-    </div>
-  </details>;
-}
-
 function RecordGrooves() {
-  const art = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const record = art.current;
-    const sleeve = record?.parentElement;
-    if (!record || !sleeve) return;
-
-    const target = record;
-    const bounds = sleeve;
-    const motion = matchMedia('(any-pointer: fine) and (prefers-reduced-motion: no-preference)');
-    let frame = 0;
-    let pointerX = 0;
-    let pointerY = 0;
-
-    function reset() {
-      cancelAnimationFrame(frame);
-      frame = 0;
-      target.style.removeProperty('--record-x');
-      target.style.removeProperty('--record-y');
-    }
-
-    function move(event: PointerEvent) {
-      if (!motion.matches || event.pointerType !== 'mouse') return;
-      pointerX = event.clientX;
-      pointerY = event.clientY;
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        const { left, top, width, height } = bounds.getBoundingClientRect();
-        const x = Math.max(-1, Math.min(1, (pointerX - left) / width * 2 - 1));
-        const y = Math.max(-1, Math.min(1, (pointerY - top) / height * 2 - 1));
-        target.style.setProperty('--record-x', x * 14 + 'px');
-        target.style.setProperty('--record-y', y * 10 + 'px');
-      });
-    }
-
-    sleeve.addEventListener('pointermove', move, { passive: true });
-    sleeve.addEventListener('pointerleave', reset);
-    motion.addEventListener('change', reset);
-    return () => {
-      sleeve.removeEventListener('pointermove', move);
-      sleeve.removeEventListener('pointerleave', reset);
-      motion.removeEventListener('change', reset);
-      reset();
-    };
-  }, []);
-
-  return <div className="record" ref={art} aria-hidden="true">
+  return <div className="record" aria-hidden="true">
     <i /><i /><i /><i /><i /><i />
     <div className="record-label" />
   </div>;
@@ -239,19 +116,19 @@ function App() {
   }
 
   function listenActions(music: Music) {
-    if (music.kind === 'artist') return <Listening key={music.id} music={music}
-      chooseTrack={() => openPlaylist({ kind: 'artist', artist: music })} />;
     const isSaved = saved.some(item => item.track.id === music.id);
-    return <>
-      <button className="playlist-option" onClick={() => openPlaylist({ kind: 'track', track: music })}
-        aria-label={'Play ' + music.title}>Play</button>
-      <button className="playlist-option" disabled={isSaved || saved.length >= playlistLimit}
-        onClick={() => saveTrack(music)} aria-label={(isSaved ? 'Saved ' : 'Save ') + music.title}>
-        {isSaved ? 'Saved' : 'Save'}
+    return <div className="listen-actions">
+      <button className="listen-button" aria-haspopup="dialog" aria-label={'Listen to ' + music.title}
+        onClick={() => openPlaylist(music.kind === 'artist'
+          ? { kind: 'artist', artist: music } : { kind: 'track', track: music })}>
+        <Icon type="headphones" /> Listen
       </button>
-    </>;
+      {music.kind === 'recording' && <SaveTrackButton track={music} saved={isSaved}
+        full={saved.length >= playlistLimit} save={() => saveTrack(music)} />}
+    </div>;
   }
 
+  const [drawTrail, setDrawTrail] = useState(false);
   const [trail, setTrail] = useState<Music[]>(() => trailFromHash(window.location.hash));
   const [branch, setBranch] = useState<Branch | null>(null);
   const [showAlternates, setShowAlternates] = useState(false);
@@ -349,6 +226,7 @@ function App() {
     function update() {
       flushSync(() => {
         clearSearch();
+        setDrawTrail(Boolean(event?.detail && next.length === trail.length + 1 && next.at(-2)?.id === active?.id));
         setTrail(next);
         setBranch(branches.current.get(nextKey) ?? null);
         setBranchError('');
@@ -523,8 +401,8 @@ function App() {
   return <div className="site">
     <header className="masthead">
       <a className="wordmark" href="./"><span className="mark"><Rabbit /></span>Music Rabbit Hole</a>
-      <button className="playlist-toggle" ref={playlistTrigger} onClick={() => openPlaylist({ kind: 'playlist' })}>
-        My playlist {saved.length > 0 && <span>{saved.length}</span>}
+      <button className="playlist-toggle" aria-haspopup="dialog" ref={playlistTrigger} onClick={() => openPlaylist({ kind: 'playlist' })}>
+        My playlist {saved.length > 0 && <span key={saved.length} className="playlist-count">{saved.length}</span>}
       </button>
     </header>
     <main>
@@ -558,7 +436,7 @@ function App() {
               aria-controls={matches?.length ? 'music-matches' : undefined}
               aria-activedescendant={matches?.[matchIndex] ? 'music-match-' + matchIndex : undefined}
               aria-label={kind === 'artist' ? 'Artist name' : 'Song title'} value={query} maxLength={100}
-              placeholder={kind === 'artist' ? 'Start with an artist you love' : 'Song title or title + artist'}
+              placeholder={kind === 'artist' ? 'Search artists' : 'Song title or title + artist'}
               onChange={event => { setQuery(event.target.value); clearSearch(); setSearchEnabled(true); }}
               onKeyDown={event => {
                 if (event.key === 'Escape') clearSearch();
@@ -589,7 +467,6 @@ function App() {
         <section className="seed" aria-labelledby="current-title">
           <div className="sleeve">
             <div className="sleeve-copy">
-              <p>{active.kind === 'artist' ? 'Exploring artist' : 'Exploring song'}</p>
               <h1 ref={heading} id="current-title" tabIndex={-1}>{active.title}</h1>
               {active.subtitle && <p className="seed-subtitle">{active.subtitle}</p>}
               {listenActions(active)}
@@ -598,7 +475,8 @@ function App() {
           </div>
           {trail.length > 1 && <nav className="trail" aria-label="Discovery trail">
             <ol>{trail.map((music, index) => <li key={index + ':' + music.id}>
-              {index > 0 && <Icon type="arrow" />}
+              {index > 0 && <span aria-hidden="true"
+                className={drawTrail && index === trail.length - 1 ? 'trail-link trail-link-new' : 'trail-link'} />}
               {index === trail.length - 1
                 ? <span aria-current="step">{music.title}</span>
                 : <button onClick={event => navigate(trail.slice(0, index + 1), event)}>{music.title}</button>}
@@ -613,7 +491,7 @@ function App() {
 
         <section className="recommendations" aria-labelledby="next-title" aria-busy={!branch && !branchError}>
           <div className="results-heading">
-            <h2 id="next-title" ref={resultsHeading} tabIndex={-1}>{onAlternates ? 'More from this branch' : 'What to listen to next'}</h2>
+            <h2 id="next-title" ref={resultsHeading} tabIndex={-1}>{onAlternates ? 'More from this branch' : 'Listen next'}</h2>
           </div>
           {branchError && <div className="result-state" role="alert">
             <p>{branchError}</p><button onClick={() => { setBranchError(''); retryBranch(value => value + 1); }}>Try again</button>
@@ -642,10 +520,10 @@ function App() {
             {shownPicks.map(pick => <li key={pick.id} className="pick">
               <div className="pick-copy">
                 <h3>{pick.title}</h3>
-                {pick.subtitle && <p className="pick-subtitle">{pick.subtitle}</p>}
+                {pick.kind === 'recording' && pick.subtitle && <p className="pick-subtitle">{pick.subtitle}</p>}
                 <p className="pick-reason">{pick.deepCut && <span className="deep-label" title="Artist has fewer than 3,000 listeners in the data we use">Deep cut</span>}{pick.reason}</p>
                 <button className="known-button" aria-label={'Already know ' + (pick.kind === 'recording' ? pick.subtitle ?? pick.title : pick.title)}
-                  onClick={() => hidePick(pick)}>Already know this</button>
+                  onClick={() => hidePick(pick)}>Already know</button>
               </div>
               <div className="pick-actions">
                 {listenActions(pick)}
