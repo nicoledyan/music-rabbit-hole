@@ -122,10 +122,57 @@ function Listening({ music, chooseTrack }: { music: Music; chooseTrack?: () => v
   </details>;
 }
 
-function RecordGrooves({ cameo = false }: { cameo?: boolean }) {
-  return <div className="record" aria-hidden="true">
+function RecordGrooves() {
+  const art = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const record = art.current;
+    const sleeve = record?.parentElement;
+    if (!record || !sleeve) return;
+
+    const target = record;
+    const bounds = sleeve;
+    const motion = matchMedia('(any-pointer: fine) and (prefers-reduced-motion: no-preference)');
+    let frame = 0;
+    let pointerX = 0;
+    let pointerY = 0;
+
+    function reset() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      target.style.removeProperty('--record-x');
+      target.style.removeProperty('--record-y');
+    }
+
+    function move(event: PointerEvent) {
+      if (!motion.matches || event.pointerType !== 'mouse') return;
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const { left, top, width, height } = bounds.getBoundingClientRect();
+        const x = Math.max(-1, Math.min(1, (pointerX - left) / width * 2 - 1));
+        const y = Math.max(-1, Math.min(1, (pointerY - top) / height * 2 - 1));
+        target.style.setProperty('--record-x', x * 14 + 'px');
+        target.style.setProperty('--record-y', y * 10 + 'px');
+      });
+    }
+
+    sleeve.addEventListener('pointermove', move, { passive: true });
+    sleeve.addEventListener('pointerleave', reset);
+    motion.addEventListener('change', reset);
+    return () => {
+      sleeve.removeEventListener('pointermove', move);
+      sleeve.removeEventListener('pointerleave', reset);
+      motion.removeEventListener('change', reset);
+      reset();
+    };
+  }, []);
+
+  return <div className="record" ref={art} aria-hidden="true">
     <i /><i /><i /><i /><i /><i />
-    <div className={cameo ? 'record-label record-cameo' : 'record-label'}>{cameo && <Rabbit />}</div>
+    <div className="record-label" />
   </div>;
 }
 
@@ -629,7 +676,7 @@ function App() {
           </button>
           {randomError && <p role="alert">{randomError}</p>}
         </div>
-        <RecordGrooves cameo />
+        <RecordGrooves />
       </section>}
 
       <footer className="footer">
