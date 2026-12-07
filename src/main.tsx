@@ -7,16 +7,34 @@ import '@fontsource/instrument-sans/latin-400.css';
 import '@fontsource/instrument-sans/latin-600.css';
 import './style.css';
 import { Icon } from './icon';
+import { TrailMap } from './trailMap';
 import { Rabbit } from './rabbit';
 import { cleanTrackLinks } from './trackLinks';
 import { PlaylistDialog, SaveTrackButton, playlistLimit, readPlaylist, storePlaylist, type PlaylistView, type SavedTrack } from './playlist';
-import { shareTrailLimit, trailFromHash, urlForTrail, type Branch, type Kind, type Links, type Music, type Pick, type Refinement } from './music';
+import { addTrail, mapFromHash, urlForMap, type ArtistArtwork, shareTrailLimit, trailFromHash, urlForTrail, type Branch, type Kind, type Links, type Music, type Pick, type Refinement } from './music';
 
 async function api<T>(params: Record<string, string>, signal?: AbortSignal, method = 'GET'): Promise<T> {
   const response = await fetch('/api/music?' + new URLSearchParams(params), { signal, method });
-  const data = await response.json();
-  if (!response.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Try again.'), { status: response.status });
-  return data as T;
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw Object.assign(new Error(data?.error || 'The music service is temporarily unavailable.'), { status: response.status });
+  }
+  return await response.json() as T;
+}
+
+async function loadMusic<T>(params: Record<string, string>, signal?: AbortSignal, delays = [1100]): Promise<T> {
+  for (const delay of delays) {
+    try {
+      return await api<T>(params, signal);
+    } catch (error) {
+      const status = (error as { status?: number }).status;
+      if (signal?.aborted || (![408, 429, 500, 502, 503, 504].includes(status ?? 0)
+        && !(error instanceof TypeError))) throw error;
+      await new Promise<void>(resolve => window.setTimeout(resolve, delay));
+      signal?.throwIfAborted();
+    }
+  }
+  return api<T>(params, signal);
 }
 
 const listeningLinks = new Map<string, Promise<Links>>();
@@ -30,10 +48,9 @@ function getListeningLinks(music: Music) {
   const params = { action: 'links', kind: music.kind, id: music.id,
     ...(music.kind === 'recording' && music.subtitle ? { title: music.title, artist: music.subtitle } : {}),
   };
-  const request = api<Links>(params).catch(async error => {
-    if (![429, 502, 503, 504].includes(error.status) && !(error instanceof TypeError)) throw error;
-    await new Promise(resolve => window.setTimeout(resolve, 1400));
-    return api<Links>(params);
+  const request = loadMusic<Links>(params, undefined, [600, 1250]).then(result => {
+    if (!Object.keys(result).length && listeningLinks.get(key) === request) listeningLinks.delete(key);
+    return result;
   }).catch(error => {
     if (listeningLinks.get(key) === request) listeningLinks.delete(key);
     throw error;
@@ -43,13 +60,19 @@ function getListeningLinks(music: Music) {
 }
 
 function loadArtistTracks(artist: Music, signal: AbortSignal) {
-  return api<Music[]>({ action: 'tracks', kind: 'artist', id: artist.id }, signal);
+  return loadMusic<Music[]>({ action: 'tracks', kind: 'artist', id: artist.id }, signal, [600, 1250]);
 }
 
 function RecordGrooves() {
   return <div className="record" aria-hidden="true">
     <i /><i /><i /><i /><i /><i />
-    <div className="record-label" />
+    <div className="record-label">
+      <div className="vinyl-runners">{Array.from({ length: 6 }, (_, index) =>
+        <span key={index} className="vinyl-runner" style={{ rotate: index * 60 + 'deg', animationDelay: index * -40 + 'ms' }}>
+          <Rabbit hopping />
+        </span>,
+      )}</div>
+    </div>
   </div>;
 }
 
@@ -72,6 +95,7 @@ function orderPicks(primary: Pick[], available: Pick[], rankedIds: string[] | un
 
 function App() {
   const [saved, setSaved] = useState<SavedTrack[]>(readPlaylist);
+  const [playlistOpenRequest, setPlaylistOpenRequest] = useState(0);
   const [playlistView, setPlaylistView] = useState<PlaylistView | null>(null);
   const [playlistPersistent, setPlaylistPersistent] = useState(true);
   const [playlistNotice, setPlaylistNotice] = useState('');
@@ -80,8 +104,10 @@ function App() {
   const updatePlaylistLinks = useCallback((id: string, links: Links) => {
     setSaved(previous => {
       const existing = previous.find(item => item.track.id === id);
-      if (!existing || JSON.stringify(existing.links) === JSON.stringify(links)) return previous;
-      return previous.map(item => item.track.id === id ? { ...item, links } : item);
+      if (!existing) return previous;
+      const merged = { ...existing.links, ...links };
+      if (JSON.stringify(existing.links) === JSON.stringify(merged)) return previous;
+      return previous.map(item => item.track.id === id ? { ...item, links: merged } : item);
     });
   }, []);
 
@@ -92,6 +118,7 @@ function App() {
   function openPlaylist(next: PlaylistView) {
     if (!playlistView) playlistOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setPlaylistView(next);
+    setPlaylistOpenRequest(value => value + 1);
   }
 
   function saveTrack(track: Music, links?: Links) {
@@ -99,7 +126,7 @@ function App() {
     setSaved(previous => previous.some(item => item.track.id === track.id) || previous.length >= playlistLimit
       ? previous : [...previous, { track, links }]);
     setPlaylistNotice('Saved ' + track.title + ' to your playlist.');
-    if (links === undefined) void getListeningLinks(track).then(result =>
+    if (!links?.['Apple Music'] || !links.Spotify) void getListeningLinks(track).then(result =>
       updatePlaylistLinks(track.id, cleanTrackLinks(result)),
     ).catch(() => {});
   }
@@ -130,6 +157,9 @@ function App() {
 
   const [drawTrail, setDrawTrail] = useState(false);
   const [trail, setTrail] = useState<Music[]>(() => trailFromHash(window.location.hash));
+  const [map, setMap] = useState(() => addTrail(mapFromHash(window.location.hash), trail));
+  const [mapOpen, setMapOpen] = useState(false);
+  const [artwork, setArtwork] = useState<{ id: string; image: ArtistArtwork }>();
   const [branch, setBranch] = useState<Branch | null>(null);
   const [showAlternates, setShowAlternates] = useState(false);
   const [branchError, setBranchError] = useState('');
@@ -163,6 +193,18 @@ function App() {
   const recentRandom = useRef<string[]>([]);
   const active = trail.at(-1);
   const trailKey = trail.map(item => item.id).join(',');
+  const artworkId = active?.kind === 'artist' ? active.id : active?.artistId;
+  const cover = artwork?.id === artworkId ? artwork?.image : undefined;
+  const root = map.findIndex(node => node.parent === -1 && node.music.id === trail[0]?.id && node.music.kind === trail[0]?.kind);
+  const currentMap = map.flatMap((node, index) => {
+    let ancestor = index;
+    while (map[ancestor].parent >= 0) ancestor = map[ancestor].parent;
+    return ancestor === root ? [{ ...node, index }] : [];
+  });
+  const mapPositions = new Map(currentMap.map((node, index) => [node.index, index]));
+  const visibleMap = currentMap.map(({ music, parent }) => ({ music, parent: mapPositions.get(parent) ?? -1 }));
+  const hasBranches = visibleMap.length > trail.length;
+  const mapLink = hasBranches ? urlForMap(window.location.href, trail, visibleMap) : undefined;
   const primary = branch?.picks.filter(pick => !known.has(pickArtistKey(pick))) ?? [];
   const replacements = branch?.alternates?.filter(pick => !known.has(pickArtistKey(pick))) ?? [];
   const available = [...primary, ...replacements];
@@ -186,7 +228,7 @@ function App() {
     const cached = branches.current.get(trailKey);
     if (!active || cached) return;
     const controller = new AbortController();
-    void api<Branch>({
+    void loadMusic<Branch>({
       action: 'branch', kind: active.kind, id: active.id, omit: trail.slice(-13, -1).map(item => item.id).join(','),
     }, controller.signal).then(result => {
       if (controller.signal.aborted) return;
@@ -197,13 +239,38 @@ function App() {
           alternateTrails.current.delete(oldest);
         }
       }
-      branches.current.set(trailKey, result);
+      if (result.picks.some(pick => pick.deepCut)) branches.current.set(trailKey, result);
       setBranch(result);
     }).catch(error => {
       if (!controller.signal.aborted) setBranchError(error.message);
     });
     return () => controller.abort();
   }, [active, trail, trailKey, branchRetry]);
+
+  useEffect(() => {
+    if (!artworkId) return;
+    const controller = new AbortController();
+    const id = artworkId;
+    let retry: number | undefined;
+    async function loadArtwork(allowRetry: boolean) {
+      try {
+        const image = await api<ArtistArtwork | null>(
+          { action: 'artwork', kind: 'artist', id }, controller.signal,
+        );
+        if (image && !controller.signal.aborted) setArtwork({ id, image });
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        if (allowRetry && !controller.signal.aborted && (status === 503 || status === 502)) {
+          retry = window.setTimeout(() => void loadArtwork(false), 1400);
+        }
+      }
+    }
+    void loadArtwork(true);
+    return () => {
+      controller.abort();
+      window.clearTimeout(retry);
+    };
+  }, [artworkId]);
 
   function clearSearch() {
     searchRequest.current?.abort();
@@ -228,6 +295,7 @@ function App() {
         clearSearch();
         setDrawTrail(Boolean(event?.detail && next.length === trail.length + 1 && next.at(-2)?.id === active?.id));
         setTrail(next);
+        setMap(previous => addTrail(previous, next));
         setBranch(branches.current.get(nextKey) ?? null);
         setBranchError('');
         setShareStatus('');
@@ -245,7 +313,15 @@ function App() {
     }
     activeTransition.current?.skipTransition();
     if (event && event.detail > 0 && document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      activeTransition.current = document.startViewTransition(update);
+      const style = document.documentElement.style;
+      const backwards = next.length < trail.length
+        && next.every((item, index) => item.id === trail[index].id && item.kind === trail[index].kind);
+      style.setProperty('--sleeve-direction', backwards ? '-1' : '1');
+      const transition = document.startViewTransition(update);
+      activeTransition.current = transition;
+      void transition.finished.catch(() => {}).then(() => {
+        if (activeTransition.current === transition) style.removeProperty('--sleeve-direction');
+      });
     } else {
       update();
     }
@@ -259,7 +335,7 @@ function App() {
     setRandomizing(true);
     const omit = [...new Set([active?.id, ...recentRandom.current].filter(Boolean))].slice(0, 12);
     try {
-      const artist = await api<Music>({ action: 'random', kind: 'artist', omit: omit.join(',') }, controller.signal);
+      const artist = await loadMusic<Music>({ action: 'random', kind: 'artist', omit: omit.join(',') }, controller.signal);
       if (controller.signal.aborted) return;
       recentRandom.current = [artist.id, ...recentRandom.current].slice(0, 11);
       navigate([artist], event);
@@ -338,12 +414,12 @@ function App() {
     resultsHeading.current?.focus({ preventScroll: true });
   }
 
-  async function shareTrail() {
-    const link = urlForTrail(window.location.href, trail);
+  async function shareTrail(includeMap = false) {
+    const link = (includeMap ? mapLink : undefined) ?? urlForTrail(window.location.href, trail);
     const shortened = trail.length > shareTrailLimit;
     try {
       await navigator.clipboard.writeText(link);
-      setShareStatus(shortened ? 'Copied the last ' + shareTrailLimit + ' stops.' : 'Trail link copied.');
+      setShareStatus(shortened ? 'Copied the last ' + shareTrailLimit + ' stops.' : includeMap ? 'Rabbit hole map copied.' : 'Trail link copied.');
       setShareLink('');
     } catch {
       setShareStatus('Copy the trail link below.');
@@ -402,13 +478,13 @@ function App() {
     <header className="masthead">
       <a className="wordmark" href="./"><span className="mark"><Rabbit /></span>Music Rabbit Hole</a>
       <button className="playlist-toggle" aria-haspopup="dialog" ref={playlistTrigger} onClick={() => openPlaylist({ kind: 'playlist' })}>
-        My playlist {saved.length > 0 && <span key={saved.length} className="playlist-count">{saved.length}</span>}
+        <Icon type="playlist" /> My playlist {saved.length > 0 && <span key={saved.length} className="playlist-count">{saved.length}</span>}
       </button>
     </header>
     <main>
       <span className="search-announcement" role="status">{playlistNotice}</span>
       {!playlistPersistent && <p className="playlist-storage" role="status">Browser storage is unavailable. Your playlist will last for this session.</p>}
-      {playlistView && <PlaylistDialog view={playlistView} saved={saved}
+      {playlistView && <PlaylistDialog view={playlistView} saved={saved} openRequest={playlistOpenRequest}
         close={() => {
           setPlaylistView(null);
           requestAnimationFrame(() => {
@@ -416,6 +492,11 @@ function App() {
             if (opener?.isConnected && opener.getClientRects().length) opener.focus();
             else playlistTrigger.current?.focus();
           });
+        }}
+        discover={track => {
+          setPlaylistView(null);
+          const alreadyActive = active?.kind === 'recording' && active.id === track.id;
+          navigate(alreadyActive ? trail : [...trail, track], { detail: 1 });
         }}
         showPlaylist={() => setPlaylistView({ kind: 'playlist' })}
         loadArtist={loadArtistTracks} loadLinks={getListeningLinks}
@@ -447,7 +528,7 @@ function App() {
                   setMatchIndex(index => index < 0 && direction < 0 ? matches.length - 1 : (index + direction + matches.length) % matches.length);
                 }
               }} />
-            <button type="submit">Search <Icon type="arrow" /></button>
+            <button type="submit" aria-label="Search"><Icon type="arrow" /></button>
           </div>
         </form>
         <span className="search-announcement" role="status">{searching ? 'Finding matches' : ''}</span>
@@ -465,14 +546,18 @@ function App() {
 
       {active ? <div className="workspace">
         <section className="seed" aria-labelledby="current-title">
-          <div className="sleeve">
+          <div className={cover ? 'sleeve sleeve-art' : 'sleeve'}>
+            {cover && <img className="sleeve-photo" src={cover.url} alt="" onError={() => setArtwork(undefined)} />}
             <div className="sleeve-copy">
               <h1 ref={heading} id="current-title" tabIndex={-1}>{active.title}</h1>
               {active.subtitle && <p className="seed-subtitle">{active.subtitle}</p>}
               {listenActions(active)}
             </div>
-            <RecordGrooves />
+            {!cover && <RecordGrooves key={trailKey} />}
           </div>
+          {cover && <a className="sleeve-credit" href={cover.source} target="_blank" rel="noopener noreferrer">
+            Photo by {cover.credit} · {cover.license}
+          </a>}
           {trail.length > 1 && <nav className="trail" aria-label="Discovery trail">
             <ol>{trail.map((music, index) => <li key={index + ':' + music.id}>
               {index > 0 && <span aria-hidden="true"
@@ -483,9 +568,15 @@ function App() {
             </li>)}</ol>
           </nav>}
           <div className="share-controls">
-            <button className="trail-share" onClick={() => void shareTrail()}>Share this rabbit hole</button>
+            {visibleMap.length > 1 && <button className="trail-share" aria-expanded={mapOpen} aria-controls="discovery-map"
+              onClick={() => setMapOpen(value => !value)}>{mapOpen ? 'Hide map' : 'View map'}</button>}
+            <button className="trail-share" onClick={() => void shareTrail()}>Share this trail</button>
+            {mapOpen && mapLink && <button className="trail-share" onClick={() => void shareTrail(true)}>Share full map</button>}
             {shareStatus && <p role="status">{shareStatus}</p>}
             {shareLink && <input aria-label="Trail link" value={shareLink} readOnly onFocus={event => event.currentTarget.select()} />}
+          </div>
+          <div id="discovery-map" hidden={!mapOpen}>
+            {mapOpen && <TrailMap nodes={visibleMap} current={trail} visit={navigate} />}
           </div>
         </section>
 
@@ -515,9 +606,11 @@ function App() {
               setLastHidden(null);
             }}>Undo</button>
           </p>}
-          {branch && !branch.note && !shownPicks.length && <p className="result-state">You’ve marked every pick in this branch as familiar.</p>}
-          {shownPicks.length > 0 && <ul className="picks">
-            {shownPicks.map(pick => <li key={pick.id} className="pick">
+          {branch && !branch.note && !shownPicks.length && <p className="result-state">
+            {pageSize ? 'You’ve marked every pick in this branch as familiar.' : 'No related tracks found for this stop.'}
+          </p>}
+          {shownPicks.length > 0 && <ul className={drawTrail ? "picks picks-arriving" : "picks"} key={trailKey}>
+            {shownPicks.map((pick, index) => <li key={pick.id} className="pick" style={{ animationDelay: index * 37 + 'ms' }}>
               <div className="pick-copy">
                 <h3>{pick.title}</h3>
                 {pick.kind === 'recording' && pick.subtitle && <p className="pick-subtitle">{pick.subtitle}</p>}
@@ -528,7 +621,7 @@ function App() {
               <div className="pick-actions">
                 {listenActions(pick)}
                 <button className="deeper" aria-label={'Go deeper from ' + pick.title}
-                  onClick={event => navigate([...trail, pick], event)}>Go deeper <Icon type="arrow" /></button>
+                  onClick={event => navigate([...trail, pick], event)}>{pick.kind === 'recording' ? 'More like this track' : 'Go deeper'} <Icon type="arrow" /></button>
               </div>
             </li>)}
           </ul>}
@@ -547,7 +640,11 @@ function App() {
         </section>
       </div> : <section className="sleeve welcome" aria-labelledby="welcome-title">
         <div className="sleeve-copy">
-          <h1 id="welcome-title">Start with something you love.</h1>
+          <h1 id="welcome-title" aria-label="Start with something you love.">
+            <span className="poster-line" aria-hidden="true">Start with</span>{' '}
+            <span className="poster-line" aria-hidden="true">something</span>{' '}
+            <span className="poster-line" aria-hidden="true">you love.</span>
+          </h1>
           <p>Pick an artist or song. Follow whatever sounds worth hearing next.</p>
           <button className="random-button" onClick={pickRandom} disabled={randomizing}>
             <Icon type="shuffle" /> {randomizing ? 'Picking an artist…' : 'Random artist'}
@@ -562,7 +659,11 @@ function App() {
           <button onClick={pickRandom} disabled={randomizing}><Icon type="shuffle" /> {randomizing ? 'Picking an artist…' : 'Random artist'}</button>
           {randomError && <p role="alert">{randomError}</p>}
         </div>}
-        <div className="credits">Music catalog data from <a href="https://musicbrainz.org/">MusicBrainz</a></div>
+        <details className="credits">
+          <summary>Credits</summary>
+          <p>Music catalog data from <a href="https://musicbrainz.org/">MusicBrainz</a>.
+            Supplementary data is licensed under <a href="https://creativecommons.org/licenses/by-nc-sa/3.0/">CC BY-NC-SA 3.0</a>.</p>
+        </details>
       </footer>
     </main>
   </div>;

@@ -1,5 +1,5 @@
 import { trackLink } from '../src/trackLinks.js';
-import type { Branch, Kind, Links, Music, Pick, Refinement, Service } from '../src/music';
+import type { ArtistArtwork, Branch, Kind, Links, Music, Pick, Refinement, Service } from '../src/music';
 
 const musicBrainz = 'https://musicbrainz.org/ws/2/';
 const labs = 'https://labs.api.listenbrainz.org/';
@@ -25,7 +25,7 @@ function scheduleCatalogCall() {
   catalogTimer = setTimeout(() => {
     catalogTimer = undefined;
     const start = listenQueue.shift() ?? catalogQueue.shift();
-    nextCatalogCall = Date.now() + 1_050;
+    nextCatalogCall = Date.now() + 1_150;
     start?.();
     scheduleCatalogCall();
   }, Math.max(0, nextCatalogCall - Date.now()));
@@ -41,7 +41,7 @@ function waitForCatalog(priority: boolean) {
   });
 }
 
-function remember<T>(key: string, load: () => Promise<T>): Promise<T> {
+function remember<T>(key: string, load: () => Promise<T>, maxAge?: (value: T) => number): Promise<T> {
   const hit = cache.get(key);
   if (hit && hit.expires > Date.now()) return hit.value as Promise<T>;
   if (cache.size >= 128) {
@@ -49,19 +49,22 @@ function remember<T>(key: string, load: () => Promise<T>): Promise<T> {
     if (oldest) cache.delete(oldest);
   }
   const value = load();
-  cache.set(key, { expires: Date.now() + 5 * 60_000, value });
-  void value.catch(() => {
-    if (cache.get(key)?.value === value) cache.delete(key);
+  const entry = { expires: Date.now() + 5 * 60_000, value };
+  cache.set(key, entry);
+  void value.then(result => {
+    if (maxAge) entry.expires = Date.now() + maxAge(result);
+  }, () => {
+    if (cache.get(key) === entry) cache.delete(key);
   });
   return value;
 }
 
-async function json<T>(base: string, path: string, params: Record<string, string> = {}, body?: object): Promise<T> {
+async function json<T>(base: string, path: string, params: Record<string, string> = {}, body?: object, priority = false): Promise<T> {
   const url = new URL(path, base);
   url.search = new URLSearchParams(params).toString();
   const requestBody = body ? JSON.stringify(body) : undefined;
   return remember(url.href + (requestBody ?? ''), async () => {
-    if (base === musicBrainz) await waitForCatalog(params.inc === 'url-rels');
+    if (base === musicBrainz) await waitForCatalog(priority);
     const response = await fetch(url, {
       method: body ? 'POST' : 'GET',
       headers: {
@@ -243,10 +246,16 @@ function definingTags(tags: Tag[] = [], limit = 6): Tag[] {
     .sort((first, second) => second.count - first.count).slice(0, limit);
 }
 
+function artistDetails(id: string) {
+  return json<CatalogArtist & { relations?: LinkRelations }>(
+    musicBrainz, 'artist/' + id, { inc: 'url-rels+tags', fmt: 'json' },
+  );
+}
+
 async function artistProfile(id: string): Promise<CatalogArtist> {
   return remember(artistProfileKey(id), async () => {
     try {
-      return await json<CatalogArtist>(musicBrainz, 'artist/' + id, { inc: 'tags', fmt: 'json' });
+      return await artistDetails(id);
     } catch {
       const fallback = await json<{ artists: CatalogArtist[] }>(musicBrainz, 'artist', {
         query: 'arid:' + id, fmt: 'json', limit: '1',
@@ -266,14 +275,11 @@ async function catalogArtists(ids: string[]): Promise<CatalogArtist[]> {
   return data.artists;
 }
 
-async function artistProfiles(ids: string[]): Promise<Map<string, CatalogArtist>> {
-  const [seedId, ...candidateIds] = ids;
-  const [seed, candidates] = await Promise.allSettled([
-    artistProfile(seedId),
-    catalogArtists(candidateIds.slice(0, 10)),
-  ]);
-  const artists = candidates.status === 'fulfilled' ? candidates.value : [];
-  if (seed.status === 'fulfilled') artists.push(seed.value);
+async function artistProfiles(seedId: string, candidateIds: string[], seedRequest: Promise<CatalogArtist | undefined>) {
+  const seed = await seedRequest;
+  const ids = seed ? candidateIds.slice(0, 10) : [seedId, ...candidateIds.slice(0, 10)];
+  const artists: CatalogArtist[] = await catalogArtists(ids).catch(() => []);
+  if (seed) artists.push(seed);
   return new Map(artists.map(artist => [artist.id, artist]));
 }
 
@@ -289,20 +295,21 @@ function genreFit(seed: Tag[], candidate: Tag[]) {
   return { overlap, primaryMatch: primaryMatch?.name };
 }
 
-async function genreDiscovery(seed: Tag[], excluded: Set<string>, vacancies: number): Promise<Pick[]> {
+async function genreDiscovery(seed: Tag[], excluded: Set<string>, vacancies: number, focusOnly = false): Promise<Pick[]> {
   const tags = seed.filter(tag => /^[\p{L}\p{N} -]{3,50}$/u.test(tag.name));
   const main = tags[0];
   if (!main) return [];
   const focus = tags.find(tag => tag.name.endsWith(' ' + main.name)) ?? main;
-  const groups = await Promise.allSettled([...new Set([focus, main])].map(async genre => {
-    const data = await json<{ artists: CatalogArtist[] }>(musicBrainz, 'artist', {
-      query: `tag:"${genre.name}" AND begin:[2005 TO *]`, fmt: 'json', limit: '25',
-    });
-    return data.artists.filter(artist => idPattern.test(artist.id) && !excluded.has(artist.id))
-      .map(artist => ({ artist, genre, ...genreFit([genre, ...tags.filter(tag => tag !== genre)], definingTags(artist.tags)) }))
-      .filter(match => match.primaryMatch === genre.name);
-  }));
-  const matches = groups.flatMap(group => group.status === 'fulfilled' ? group.value : []);
+  const genres = focusOnly ? [focus] : [...new Set([focus, main])];
+  const searchTags = genres.map(genre => `tag:"${genre.name}"`).join(' OR ');
+  const query = (genres.length === 1 ? searchTags : '(' + searchTags + ')') + ' AND begin:[2005 TO *]';
+  const data = await json<{ artists: CatalogArtist[] }>(musicBrainz, 'artist', {
+    query, fmt: 'json', limit: genres.length === 1 ? '25' : '45',
+  });
+  const matches = data.artists.filter(artist => idPattern.test(artist.id) && !excluded.has(artist.id))
+    .flatMap(artist => genres.map(genre => ({
+      artist, genre, ...genreFit([genre, ...tags.filter(tag => tag !== genre)], definingTags(artist.tags)),
+    })).filter(match => match.primaryMatch === match.genre.name));
   matches.sort((first, second) => Number(second.genre === focus) - Number(first.genre === focus)
     || second.overlap - first.overlap);
   const counts = await artistAudience(matches.map(match => match.artist.id));
@@ -404,19 +411,46 @@ async function labelDiscovery(
   };
 }
 
+async function beforeDeadline<T>(deadline: number, load: () => Promise<T>): Promise<T | undefined> {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      load().catch(() => undefined),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), remaining); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function branch(kind: Kind, id: string, omit: string[]): Promise<Branch> {
+  const startedAt = performance.now();
+  const enrichmentDeadline = startedAt + 2800;
+  const reserveTarget = 6;
+  const seedRequest = kind === 'artist' ? artistDetails(id).catch(() => undefined) : Promise.resolve(undefined);
   const pool = (await candidates(kind, id)).filter(row => !omit.includes(row.id));
   const candidateIds = pool.map(row => row.id);
   const credits = kind === 'recording' ? await recordingCredits([id, ...candidateIds]) : new Map<string, string>();
   const artistKey = (music: Music) => music.kind === 'artist' ? music.id : credits.get(music.id);
   const seedArtist = kind === 'artist' ? id : credits.get(id);
-  const [profiles, counts] = await Promise.all([
-    kind === 'artist' ? artistProfiles([id, ...candidateIds]) : new Map<string, CatalogArtist>(),
-    artistAudience(pool.flatMap(row => {
-      const artistId = artistKey(row);
-      return artistId ? [artistId] : [];
-    })),
-  ]);
+  const profileRequest = kind === 'artist' ? artistProfiles(id, candidateIds, seedRequest) : Promise.resolve(new Map<string, CatalogArtist>());
+  const genreRequest = kind === 'artist' ? profileRequest.then(async profiles => {
+    const seed = definingTags(profiles.get(id)?.tags, 12);
+    const excluded = new Set([id, ...omit]);
+    try {
+      return await genreDiscovery(seed, excluded, reserveTarget + 3);
+    } catch (error) {
+      if (!(error instanceof BusyError)) return [];
+      return genreDiscovery(seed, excluded, reserveTarget + 3, true).catch(() => []);
+    }
+  }).catch(() => []) : Promise.resolve([]);
+  const countsRequest = artistAudience(pool.flatMap(row => {
+    const artistId = artistKey(row);
+    return artistId ? [artistId] : [];
+  }));
+  const [profiles, counts] = await Promise.all([profileRequest, countsRequest]);
   const seedProfile = profiles.get(id);
   const seedTags = definingTags(seedProfile?.tags);
   const seen = new Set<string>();
@@ -450,26 +484,29 @@ async function branch(kind: Kind, id: string, omit: string[]): Promise<Branch> {
   );
   const deep: Pick[] = [...new Set([...closest, smallerAudience, ...credibleDeep])]
     .filter(row => row !== undefined).slice(0, 3).map(row => ({ ...row, deepCut: true }));
+  const reserve: Pick[] = credibleDeep.filter(row => !deep.some(pick => pick.id === row.id))
+    .map(row => ({ ...row, deepCut: true }));
+
+  if (kind === 'artist' && deep.length + reserve.length < reserveTarget) {
+    const extras = deep.length < 3
+      ? await genreRequest
+      : await beforeDeadline(enrichmentDeadline, () => genreRequest) ?? [];
+    const seen = new Set([...deep, ...reserve].map(pick => pick.id));
+    const distinct = extras.filter(pick => !seen.has(pick.id)).slice(0, reserveTarget - deep.length - reserve.length);
+    const vacancies = 3 - deep.length;
+    deep.push(...distinct.slice(0, vacancies));
+    reserve.push(...distinct.slice(vacancies));
+  }
+
   if (deep.length < 3) {
     const scoredArtists = new Map(ranked.flatMap(row => {
       const artistId = artistKey(row);
       return artistId ? [[artistId, row.affinity] as const] : [];
     }));
-    const excluded = new Set([...omit, ...deep.map(row => artistKey(row) ?? row.id)]);
+    const excluded = new Set([id, ...omit, ...deep.map(row => artistKey(row) ?? row.id)]);
     const labelPick = await labelDiscovery(kind, id, seedArtist, seedTags, excluded, scoredArtists)
       .catch(() => undefined);
     if (labelPick) deep.push(labelPick);
-  }
-  const reserve: Pick[] = credibleDeep.filter(row => !deep.some(pick => pick.id === row.id))
-    .map(row => ({ ...row, deepCut: true }));
-  const reserveTarget = 6;
-  if (kind === 'artist' && deep.length + reserve.length < reserveTarget) {
-    const extras = await genreDiscovery(definingTags(seedProfile?.tags, 12),
-      new Set([id, ...omit, ...reserve.map(row => row.id), ...deep.map(row => row.id)]),
-      reserveTarget - deep.length - reserve.length).catch(() => []);
-    const vacancies = 3 - deep.length;
-    deep.push(...extras.slice(0, vacancies));
-    reserve.push(...extras.slice(vacancies));
   }
   const established = ranked.filter(row => row.listeners !== null && row.listeners >= deepCutListenerLimit)
     .sort((first, second) =>
@@ -591,37 +628,60 @@ async function artistTracks(artistId: string): Promise<Music[]> {
     const key = songWords(title).join(' ');
     if (!unique.has(key)) unique.set(key, { id, kind: 'recording', title, artistId, subtitle });
   }
-  const top = await json<TopRecording[]>(popularity, 'top-recordings-for-artist/' + artistId).catch(() => []);
-  for (const track of top) {
+  const loadCatalog = () => json<{ recordings: CatalogSong[] }>(musicBrainz, 'recording', {
+    query: 'arid:' + artistId, fmt: 'json', limit: '25',
+  }, undefined, true).then(value => ({ value }), error => ({ error }));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let catalogRequest: ReturnType<typeof loadCatalog> | undefined;
+  const startCatalog = () => catalogRequest ??= loadCatalog();
+  const catalogReady = new Promise<{ source: 'catalog'; result: Awaited<ReturnType<typeof loadCatalog>> }>(resolve => {
+    timer = setTimeout(() => {
+      void startCatalog().then(result => resolve({ source: 'catalog', result }));
+    }, 650);
+  });
+  const top = json<TopRecording[]>(popularity, 'top-recordings-for-artist/' + artistId)
+    .then(value => ({ source: 'top' as const, value }), error => ({ source: 'top' as const, error }));
+  const first = await Promise.race([top, catalogReady]);
+  clearTimeout(timer);
+
+  function addCatalog(result: { recordings: CatalogSong[] }) {
+    const variant = (song: CatalogSong) => Number(recordingVariant.test(song.title + ' ' + (song.disambiguation ?? '')));
+    const songs = [...result.recordings].sort((a, b) => variant(a) - variant(b)
+      || (b.releases?.length ?? 0) - (a.releases?.length ?? 0));
+    for (const song of songs) {
+      const credits = song['artist-credit'] ?? [];
+      if (!credits.some(credit => credit.artist.id === artistId)) continue;
+      add(song.id, song.title, credits.map(credit => credit.name || credit.artist.name).join(' & '));
+      if (unique.size === 5) break;
+    }
+  }
+
+  if (first.source === 'catalog' && 'value' in first.result) {
+    addCatalog(first.result.value);
+    if (unique.size === 5) return [...unique.values()];
+  }
+  const popular = first.source === 'top' ? first : await top;
+  for (const track of ('value' in popular ? popular.value : [])) {
     if (!track.artist_mbids?.includes(artistId)) continue;
     add(track.recording_mbid, track.recording_name, track.artist_name);
     if (unique.size === 5) return [...unique.values()];
   }
-  const catalog = await json<{ recordings: CatalogSong[] }>(musicBrainz, 'recording', {
-    query: 'arid:' + artistId, fmt: 'json', limit: '25',
-  }).catch(error => {
-    if (!unique.size) throw error;
-    return { recordings: [] };
-  });
-  const variant = (song: CatalogSong) => Number(recordingVariant.test(song.title + ' ' + (song.disambiguation ?? '')));
-  const songs = [...catalog.recordings].sort((first, second) => variant(first) - variant(second)
-    || (second.releases?.length ?? 0) - (first.releases?.length ?? 0));
-  for (const song of songs) {
-    const credits = song['artist-credit'] ?? [];
-    if (!credits.some(credit => credit.artist.id === artistId)) continue;
-    add(song.id, song.title, credits.map(credit => credit.name || credit.artist.name).join(' & '));
-    if (unique.size === 5) break;
+  if (first.source === 'top') {
+    const catalog = await startCatalog();
+    if ('value' in catalog) addCatalog(catalog.value);
+    else if (!unique.size) throw catalog.error;
+  } else if ('error' in first.result && !unique.size) {
+    throw first.result.error;
   }
   return [...unique.values()];
 }
 
 
-async function links(kind: Kind, id: string): Promise<Links> {
-  const data = await json<{ relations?: { ended?: boolean; url?: { resource: string } }[] }>(
-    musicBrainz, kind + '/' + id, { inc: 'url-rels', fmt: 'json' },
-  );
+type LinkRelations = { type?: string; ended?: boolean; url?: { resource: string } }[];
+
+function directLinks(kind: Kind, relations: LinkRelations = []): Links {
   const matches: Links = {};
-  for (const relation of data.relations ?? []) {
+  for (const relation of relations) {
     if (relation.ended || !relation.url) continue;
     try {
       const url = new URL(relation.url.resource);
@@ -635,6 +695,66 @@ async function links(kind: Kind, id: string): Promise<Links> {
     }
   }
   return matches;
+}
+
+async function links(kind: Kind, id: string): Promise<Links> {
+  const data = await json<{ relations?: LinkRelations; isrcs?: string[] }>(
+    musicBrainz, kind + '/' + id, { inc: kind === 'recording' ? 'url-rels+isrcs' : 'url-rels', fmt: 'json' }, undefined, true,
+  );
+  const matches = directLinks(kind, data.relations);
+  if (kind !== 'recording' || matches.Spotify) return matches;
+
+  const isrc = data.isrcs?.find(value => /^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(value));
+  if (!isrc) return matches;
+
+  const sameRecording = await json<{ recordings: { relations?: LinkRelations }[] }>(
+    musicBrainz, 'isrc/' + isrc, { inc: 'url-rels', fmt: 'json' },
+  ).catch(() => undefined);
+  for (const recording of sameRecording?.recordings ?? []) {
+    const spotify = directLinks('recording', recording.relations).Spotify;
+    if (spotify) return { ...matches, Spotify: spotify };
+  }
+  return matches;
+}
+
+async function artistArtwork(id: string): Promise<ArtistArtwork | null> {
+  const artist = await artistDetails(id);
+  const wikidata = artist.relations?.find(relation => relation.type === 'wikidata' && !relation.ended)?.url?.resource;
+  const entity = wikidata?.match(/^https?:\/\/www\.wikidata\.org\/wiki\/(Q[1-9]\d{0,12})$/)?.[1];
+  if (!entity) return null;
+
+  type Claim = { rank?: string; mainsnak?: { datavalue?: { value?: unknown } } };
+  const data = await json<{ entities: Record<string, { claims?: { P18?: Claim[] } }> }>(
+    'https://www.wikidata.org/', 'w/api.php', { action: 'wbgetentities', ids: entity, props: 'claims', format: 'json' },
+  );
+  const file = data.entities[entity]?.claims?.P18?.find(claim => claim.rank !== 'deprecated')?.mainsnak?.datavalue?.value;
+  if (typeof file !== 'string' || file.length > 255 || /[|#]/.test(file)) return null;
+
+  type ImageInfo = {
+    thumburl?: string;
+    extmetadata?: Record<string, { value?: string }>;
+    mime?: string;
+    width?: number;
+    height?: number;
+  };
+  const commons = 'https://commons.wikimedia.org/';
+  const image = await json<{ query?: { pages?: { imageinfo?: ImageInfo[] }[] } }>(commons, 'w/api.php', {
+    action: 'query', titles: 'File:' + file, prop: 'imageinfo', iiprop: 'url|mime|size|extmetadata',
+    iiurlwidth: '640', iiextmetadatafilter: 'Artist|LicenseShortName|Restrictions',
+    format: 'json', formatversion: '2',
+  });
+  const info = image.query?.pages?.[0]?.imageinfo?.[0];
+  if (!info?.width || !info.height || info.width / info.height < 1.15) return null;
+  const license = info.extmetadata?.LicenseShortName?.value;
+  const credit = info?.extmetadata?.Artist?.value?.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!info?.thumburl || !/^image\/(?:jpeg|png|webp)$/.test(info.mime ?? '') || !license || !credit
+    || !/^(?:CC BY(?:-SA)? [1-4]\.0|CC0(?: 1\.0)?|Public domain)$/i.test(license)
+    || info.extmetadata?.Restrictions?.value) return null;
+  const url = new URL(info.thumburl);
+  if (!['https://upload.wikimedia.org', 'https://thumb.wikimedia.org'].includes(url.origin)
+    || url.username || url.password || !url.pathname.startsWith('/wikipedia/commons/')) return null;
+  url.search = '';
+  return { url: url.href, source: commons + 'wiki/File:' + encodeURIComponent(file.replaceAll(' ', '_')), credit, license };
 }
 
 async function appleTrackLink(title: string, artist: string) {
@@ -657,11 +777,16 @@ async function listeningLinks(kind: Kind, id: string, params: URLSearchParams): 
   const title = params.get('title')?.trim().slice(0, 200);
   const artist = params.get('artist')?.trim().slice(0, 200);
   if (kind !== 'recording' || !title || !artist) return links(kind, id);
+  const findApple = () => appleTrackLink(title, artist).then(value => ({ value }), error => ({ error }));
+  let secondary: ReturnType<typeof findApple> | undefined;
+  const timer = setTimeout(() => { secondary = findApple(); }, 350);
   const catalog = await links(kind, id).then(value => ({ value }), error => ({ error }));
-  if ('value' in catalog && Object.keys(catalog.value).length) return catalog.value;
-  const apple = await appleTrackLink(title, artist).catch(() => undefined);
-  if (apple) return { 'Apple Music': apple };
+  clearTimeout(timer);
+  if ('value' in catalog && catalog.value['Apple Music']) return catalog.value;
+  const apple = await (secondary ?? findApple());
+  if ('value' in apple && apple.value) return { ...('value' in catalog ? catalog.value : {}), 'Apple Music': apple.value };
   if ('error' in catalog) throw catalog.error;
+  if ('error' in apple && !Object.keys(catalog.value).length) throw apple.error;
   return catalog.value;
 }
 
@@ -669,21 +794,46 @@ async function listeningLinks(kind: Kind, id: string, params: URLSearchParams): 
 const randomPageSize = 50;
 const randomPageCount = 20;
 
+const recentRandomPages = new Map<number, { artists: Music[]; expires: number }>();
+
+async function randomChartPage(page: number): Promise<Music[]> {
+  const result = await json<{ payload?: { artists?: { artist_mbid: string | null; artist_name: string }[] } }>(
+    statsApi, 'sitewide/artists',
+    { range: 'month', count: String(randomPageSize), offset: String(page * randomPageSize) },
+  );
+  const artists = (result.payload?.artists ?? []).flatMap(({ artist_mbid, artist_name }) =>
+    artist_mbid && idPattern.test(artist_mbid) && artist_name?.trim()
+      ? [{ id: artist_mbid, kind: 'artist' as const, title: artist_name }] : [],
+  );
+  if (artists.length) recentRandomPages.set(page, { artists, expires: Date.now() + 24 * 60 * 60_000 });
+  return artists;
+}
+
 async function randomArtist(omit: string[]): Promise<Music> {
-  const firstPage = Math.floor(Math.random() * randomPageCount);
-  const pages = [firstPage, (firstPage + 1 + Math.floor(Math.random() * (randomPageCount - 1))) % randomPageCount];
-  for (const page of pages) {
-    const result = await json<{ payload: { artists: { artist_mbid: string | null; artist_name: string }[] } }>(
-      statsApi, 'sitewide/artists',
-      { range: 'month', count: String(randomPageSize), offset: String(page * randomPageSize) },
-    );
-    const choices = result.payload.artists.filter(row =>
-      row.artist_mbid && idPattern.test(row.artist_mbid) && row.artist_name && !omit.includes(row.artist_mbid),
-    );
-    const pick = choices[Math.floor(Math.random() * choices.length)];
-    if (pick?.artist_mbid) return { id: pick.artist_mbid, kind: 'artist', title: pick.artist_name };
+  const eligible = (artists: Music[]) => artists.filter(artist => !omit.includes(artist.id));
+  const pick = (artists: Music[]) => artists[Math.floor(Math.random() * artists.length)];
+  const pool = Array.from({ length: randomPageCount }, (_, page) => page);
+  const nextPages = () => Array.from({ length: 4 }, () =>
+    pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+  async function scan(pages: number[]) {
+    return Promise.any(pages.map(async page => {
+      const artist = pick(eligible(await randomChartPage(page)));
+      if (!artist) throw new Error('No eligible artist on this chart page');
+      return artist;
+    })).catch(() => undefined);
   }
-  throw new Error('No random artist available');
+
+  const liveRequest = scan(nextPages());
+  const now = Date.now();
+  const cached = new Map([...recentRandomPages.values()].filter(page => page.expires > now)
+    .flatMap(page => page.artists.map(artist => [artist.id, artist])));
+  const remembered = pick(eligible([...cached.values()]));
+  if (remembered) return await beforeDeadline(performance.now() + 850, () => liveRequest) ?? remembered;
+  const live = await liveRequest;
+  if (live) return live;
+  const fallback = await scan(nextPages());
+  if (fallback) return fallback;
+  throw new BusyError('Random artists are temporarily unavailable');
 }
 
 export async function musicApi(request: Request): Promise<Response> {
@@ -716,7 +866,8 @@ export async function musicApi(request: Request): Promise<Response> {
       if (refining && !process.env.GROQ_API_KEY) {
         return Response.json({ error: 'Deep-cut refinement is unavailable.' }, { status: 503 });
       }
-      const discovery = await remember('branch:' + JSON.stringify([kind, id, omit]), () => branch(kind, id, omit));
+      const discovery = await remember('branch:' + JSON.stringify([kind, id, omit]), () => branch(kind, id, omit),
+        value => value.picks.some(pick => pick.deepCut) ? 5 * 60_000 : 10_000);
       if (refining) {
         const title = params.get('title')?.trim().slice(0, 200);
         const artist = params.get('artist')?.trim().slice(0, 200) ?? '';
@@ -726,6 +877,8 @@ export async function musicApi(request: Request): Promise<Response> {
         });
       }
       result = { ...discovery, canRefine: Boolean(process.env.GROQ_API_KEY) && verifiedDeepCuts(discovery).length >= 3 };
+    } else if (id && idPattern.test(id) && kind === 'artist' && action === 'artwork') {
+      result = await artistArtwork(id);
     } else if (id && idPattern.test(id) && kind === 'artist' && action === 'tracks') {
       result = await artistTracks(id);
     } else if (id && idPattern.test(id) && action === 'links') {
@@ -738,15 +891,18 @@ export async function musicApi(request: Request): Promise<Response> {
     } else {
       return Response.json({ error: 'Invalid music lookup.' }, { status: 400 });
     }
-    return Response.json(result, {
-      headers: { 'Cache-Control': 'public, max-age=60, s-maxage=120' },
-    });
+    const weakBranch = action === 'branch' && !(result as Branch).picks.some(pick => pick.deepCut);
+    const cacheControl = weakBranch ? 'no-store' : action === 'tracks' || action === 'branch'
+      ? 'public, max-age=120, s-maxage=300, stale-while-revalidate=600'
+      : 'public, max-age=60, s-maxage=120';
+    return Response.json(result, { headers: { 'Cache-Control': cacheControl } });
   } catch (error) {
     const busy = error instanceof BusyError;
     return Response.json(
       { error: refining
         ? (busy ? 'Refinement is busy. Give it a moment and try again.' : 'Refinement is unavailable right now.')
-        : (busy ? 'The music catalog is busy. Give it a moment and try again.' : 'The music service could not load this request. Try again.') },
+        : action === 'random' ? 'Random artist is temporarily unavailable. Try again in a moment.'
+          : (busy ? 'The music catalog is busy. Give it a moment and try again.' : 'The music service could not load this request. Try again.') },
       { status: busy ? 503 : 502 },
     );
   }

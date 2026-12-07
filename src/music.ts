@@ -47,3 +47,62 @@ export function urlForTrail(path: string, trail: Music[]): string {
   }).toString();
   return url.href;
 }
+
+export type TrailNode = { music: Music; parent: number };
+const mapLimit = 64;
+
+export function addTrail(nodes: TrailNode[], path: Music[]) {
+  const next = [...nodes];
+  let parent = -1;
+  for (const music of path) {
+    const edge = next.findIndex(node => node.parent === parent && node.music.id === music.id && node.music.kind === music.kind);
+    if (edge >= 0) parent = edge;
+    else {
+      next.push({ parent, music });
+      parent = next.length - 1;
+    }
+  }
+  return next;
+}
+
+export function pathToNode(nodes: TrailNode[], index: number) {
+  const path: Music[] = [];
+  for (let current = index; current >= 0; current = nodes[current].parent) path.unshift(nodes[current].music);
+  return path;
+}
+
+export function mapFromHash(hash: string): TrailNode[] {
+  const encoded = new URLSearchParams(hash.slice(1)).get('map');
+  if (!encoded || encoded.length > 16_000) return [];
+  try {
+    const rows: unknown = JSON.parse(encoded);
+    if (!Array.isArray(rows) || rows.length > mapLimit) return [];
+    const nodes: TrailNode[] = [];
+    for (const row of rows) {
+      if (!Array.isArray(row)) return [];
+      const [parent, ...music] = row;
+      if (!Number.isInteger(parent) || parent < -1 || parent >= nodes.length) return [];
+      const [parsed] = trailFromHash('#' + new URLSearchParams({ trail: JSON.stringify([music]) }));
+      if (!parsed) return [];
+      nodes.push({ parent, music: parsed });
+    }
+    return nodes;
+  } catch {
+    return [];
+  }
+}
+
+export function urlForMap(path: string, trail: Music[], nodes: TrailNode[]) {
+  if (trail.length > shareTrailLimit) return;
+  const url = new URL(urlForTrail(path, trail));
+  const params = new URLSearchParams(url.hash.slice(1));
+  const rows = nodes.map(({ parent, music }) =>
+    [parent, music.kind, music.id, music.title.slice(0, 200), music.subtitle?.slice(0, 200), music.artistId]);
+  const encoded = JSON.stringify(rows);
+  if (rows.length > mapLimit || encoded.length > 16_000) return;
+  params.set('map', encoded);
+  url.hash = params.toString();
+  return url.href;
+}
+
+export type ArtistArtwork = { url: string; source: string; credit: string; license: string };

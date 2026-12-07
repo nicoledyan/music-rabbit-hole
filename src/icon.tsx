@@ -1,6 +1,10 @@
-export function Icon({ type }: { type: 'arrow' | 'search' | 'headphones' | 'shuffle' | 'play' | 'close' | 'plus' | 'check' | 'up' | 'down' }) {
+export function Icon({ type }: { type: 'arrow' | 'search' | 'headphones' | 'shuffle' | 'play' | 'close' | 'plus' | 'check' | 'up' | 'down' | 'previous' | 'next' | 'external' | 'playlist' }) {
   const paths = {
     arrow: 'M4 10h12m-5-5 5 5-5 5',
+    previous: 'M5 5v10m10-10-8 5 8 5Z',
+    next: 'M15 5v10M5 5l8 5-8 5Z',
+    external: 'M5 15 15 5m-7 0h7v7',
+    playlist: 'M3 5h11M3 9h11M3 13h6m6-2v5m0 0-2.5 1.2a1.4 1.4 0 1 1-1-2.6L15 14',
     search: 'M14 14l4 4M15 8.5A6.5 6.5 0 1 1 2 8.5a6.5 6.5 0 0 1 13 0Z',
     play: 'M7 4.5 16 10l-9 5.5Z',
     close: 'm5 5 10 10M15 5 5 15',
