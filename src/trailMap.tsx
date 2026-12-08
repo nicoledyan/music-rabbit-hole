@@ -12,18 +12,18 @@ export function TrailMap({ nodes, current, visit }: {
     children.set(parent, group);
   });
 
-  function render(parent: number) {
+  function render(parent: number, depth = 0) {
     const group = children.get(parent);
     return group && <ul>{group.map(index => {
       const { music } = nodes[index];
       const path = pathToNode(nodes, index);
       const active = path.length === current.length
         && path.every((item, position) => item.id === current[position].id && item.kind === current[position].kind);
-      return <li key={index}>
+      return <li key={index} className={depth >= 3 ? "trail-map-flat" : undefined}>
         <button aria-current={active ? 'step' : undefined} onClick={event => visit(path, event)}>
           {music.title}{music.kind === 'recording' && music.subtitle && <small>{music.subtitle}</small>}
         </button>
-        {render(index)}
+        {render(index, depth + 1)}
       </li>;
     })}</ul>;
   }

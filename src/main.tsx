@@ -93,7 +93,25 @@ function orderPicks(primary: Pick[], available: Pick[], rankedIds: string[] | un
   return [...new Set([...ranked, ...preferred, ...eligible])].slice(0, pageSize);
 }
 
+const resumeKey = 'rabbit-hole-last-route-v1';
+
+function readResume() {
+  try {
+    const hash = localStorage.getItem(resumeKey) ?? '';
+    const path = trailFromHash(hash);
+    return path.length ? { path, nodes: mapFromHash(hash) } : null;
+  } catch {
+    return null;
+  }
+}
+
+function featuredFromHash(hash: string) {
+  const value = new URLSearchParams(hash.slice(1)).get('featured');
+  return value ? trailFromHash('#' + new URLSearchParams({ trail: value }))[0] : undefined;
+}
+
 function App() {
+  const [rabbitHop, setRabbitHop] = useState(0);
   const [saved, setSaved] = useState<SavedTrack[]>(readPlaylist);
   const [playlistOpenRequest, setPlaylistOpenRequest] = useState(0);
   const [playlistView, setPlaylistView] = useState<PlaylistView | null>(null);
@@ -126,6 +144,9 @@ function App() {
     setSaved(previous => previous.some(item => item.track.id === track.id) || previous.length >= playlistLimit
       ? previous : [...previous, { track, links }]);
     setPlaylistNotice('Saved ' + track.title + ' to your playlist.');
+    if ('deepCut' in track && track.deepCut === true && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setRabbitHop(value => value + 1);
+    }
     if (!links?.['Apple Music'] || !links.Spotify) void getListeningLinks(track).then(result =>
       updatePlaylistLinks(track.id, cleanTrackLinks(result)),
     ).catch(() => {});
@@ -159,6 +180,9 @@ function App() {
   const [trail, setTrail] = useState<Music[]>(() => trailFromHash(window.location.hash));
   const [map, setMap] = useState(() => addTrail(mapFromHash(window.location.hash), trail));
   const [mapOpen, setMapOpen] = useState(false);
+  const [resume] = useState(readResume);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [featured, setFeatured] = useState(() => featuredFromHash(window.location.hash));
   const [artwork, setArtwork] = useState<{ id: string; image: ArtistArtwork }>();
   const [branch, setBranch] = useState<Branch | null>(null);
   const [showAlternates, setShowAlternates] = useState(false);
@@ -191,6 +215,35 @@ function App() {
   const alternateTrails = useRef(new Set<string>());
   const activeTransition = useRef<ViewTransition | null>(null);
   const recentRandom = useRef<string[]>([]);
+  const searchOptions = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (matchIndex < 0) return;
+    const list = searchOptions.current;
+    const option = list?.children[matchIndex] as HTMLElement | undefined;
+    if (!list || !option) return;
+    const bounds = list.getBoundingClientRect();
+    const focus = option.getBoundingClientRect();
+    if (focus.bottom > bounds.bottom) list.scrollTop += focus.bottom - bounds.bottom;
+    if (focus.top < bounds.top) list.scrollTop -= bounds.top - focus.top;
+  }, [matchIndex, matches]);
+  useEffect(() => {
+    const list = searchOptions.current;
+    if (!list || !matches?.length) return;
+    function sizeList() {
+      const viewport = window.visualViewport;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      list?.style.setProperty('--search-height', Math.max(96, bottom - list.getBoundingClientRect().top - 18) + 'px');
+    }
+    sizeList();
+    window.addEventListener('resize', sizeList);
+    window.visualViewport?.addEventListener('resize', sizeList);
+    window.visualViewport?.addEventListener('scroll', sizeList);
+    return () => {
+      window.removeEventListener('resize', sizeList);
+      window.visualViewport?.removeEventListener('resize', sizeList);
+      window.visualViewport?.removeEventListener('scroll', sizeList);
+    };
+  }, [matches]);
   const active = trail.at(-1);
   const trailKey = trail.map(item => item.id).join(',');
   const artworkId = active?.kind === 'artist' ? active.id : active?.artistId;
@@ -205,6 +258,16 @@ function App() {
   const visibleMap = currentMap.map(({ music, parent }) => ({ music, parent: mapPositions.get(parent) ?? -1 }));
   const hasBranches = visibleMap.length > trail.length;
   const mapLink = hasBranches ? urlForMap(window.location.href, trail, visibleMap) : undefined;
+  useEffect(() => {
+    if (!active) return;
+    try {
+      const link = urlForMap(window.location.href, trail, visibleMap) ?? urlForTrail(window.location.href, trail);
+      localStorage.setItem(resumeKey, new URL(link).hash);
+    } catch {
+      // Browsing and sharing still work without browser storage.
+    }
+  }, [trail, map]);
+
   const primary = branch?.picks.filter(pick => !known.has(pickArtistKey(pick))) ?? [];
   const replacements = branch?.alternates?.filter(pick => !known.has(pickArtistKey(pick))) ?? [];
   const available = [...primary, ...replacements];
@@ -229,7 +292,7 @@ function App() {
     if (!active || cached) return;
     const controller = new AbortController();
     void loadMusic<Branch>({
-      action: 'branch', kind: active.kind, id: active.id, omit: trail.slice(-13, -1).map(item => item.id).join(','),
+      action: 'branch', kind: active.kind, id: active.id, omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
     }, controller.signal).then(result => {
       if (controller.signal.aborted) return;
       if (branches.current.size >= 64) {
@@ -299,6 +362,8 @@ function App() {
         setBranch(branches.current.get(nextKey) ?? null);
         setBranchError('');
         setShareStatus('');
+        setShareOpen(false);
+        setFeatured(undefined);
         setShareLink('');
         refinementRequest.current?.abort();
         setRefining(false);
@@ -415,7 +480,15 @@ function App() {
   }
 
   async function shareTrail(includeMap = false) {
-    const link = (includeMap ? mapLink : undefined) ?? urlForTrail(window.location.href, trail);
+    const url = new URL((includeMap ? mapLink : undefined) ?? urlForTrail(window.location.href, trail));
+    if (featured) {
+      const params = new URLSearchParams(url.hash.slice(1));
+      const featuredUrl = new URL(urlForTrail(url.href, [featured]));
+      const featuredTrail = new URLSearchParams(featuredUrl.hash.slice(1)).get('trail');
+      if (featuredTrail) params.set('featured', featuredTrail);
+      url.hash = params.toString();
+    }
+    const link = url.href;
     const shortened = trail.length > shareTrailLimit;
     try {
       await navigator.clipboard.writeText(link);
@@ -446,7 +519,7 @@ function App() {
       const result = await api<Refinement>({
         action: 'refine', kind: active.kind, id: active.id, title: active.title,
         artist: active.kind === 'recording' ? active.subtitle ?? '' : '',
-        omit: trail.slice(-13, -1).map(item => item.id).join(','),
+        omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
       }, controller.signal, 'POST');
       if (controller.signal.aborted) return;
       const visibleIds = new Set(available.filter(pick => pick.deepCut).map(pick => pick.id));
@@ -478,7 +551,9 @@ function App() {
     <header className="masthead">
       <a className="wordmark" href="./"><span className="mark"><Rabbit /></span>Music Rabbit Hole</a>
       <button className="playlist-toggle" aria-haspopup="dialog" ref={playlistTrigger} onClick={() => openPlaylist({ kind: 'playlist' })}>
-        <Icon type="playlist" /> My playlist {saved.length > 0 && <span key={saved.length} className="playlist-count">{saved.length}</span>}
+        {rabbitHop
+          ? <span key={rabbitHop} className="playlist-rabbit" onAnimationEnd={() => setRabbitHop(0)}><Rabbit /></span>
+          : <Icon type="playlist" />} My playlist {saved.length > 0 && <span key={saved.length} className="playlist-count">{saved.length}</span>}
       </button>
     </header>
     <main>
@@ -534,8 +609,8 @@ function App() {
         <span className="search-announcement" role="status">{searching ? 'Finding matches' : ''}</span>
         {searchError && <p className="search-status error" role="alert">{searchError}</p>}
         {matches && <div className="search-results">
-          <div className="search-results-head"><strong>{matches.length ? 'Choose a match' : 'No matches found'}</strong><button onClick={clearSearch}>Close</button></div>
-          {!!matches.length && <div role="listbox" id="music-matches" aria-label="Music matches">
+          {!matches.length && <p role="status">No matches found.</p>}
+          {!!matches.length && <div ref={searchOptions} role="listbox" id="music-matches" aria-label="Music matches">
             {matches.map((music, index) => <button className="match" key={music.id} id={'music-match-' + index}
               role="option" tabIndex={-1} aria-selected={index === matchIndex} onClick={event => navigate([music], event)}>
               <span>{music.title}{music.subtitle && <small>{music.subtitle}</small>}</span><Icon type="arrow" />
@@ -559,7 +634,8 @@ function App() {
             Photo by {cover.credit} · {cover.license}
           </a>}
           {trail.length > 1 && <nav className="trail" aria-label="Discovery trail">
-            <ol>{trail.map((music, index) => <li key={index + ':' + music.id}>
+            <ol>{trail.map((music, index) => <li key={index + ':' + music.id}
+              className={index > 0 && index < trail.length - 2 ? 'trail-middle' : undefined}>
               {index > 0 && <span aria-hidden="true"
                 className={drawTrail && index === trail.length - 1 ? 'trail-link trail-link-new' : 'trail-link'} />}
               {index === trail.length - 1
@@ -570,10 +646,33 @@ function App() {
           <div className="share-controls">
             {visibleMap.length > 1 && <button className="trail-share" aria-expanded={mapOpen} aria-controls="discovery-map"
               onClick={() => setMapOpen(value => !value)}>{mapOpen ? 'Hide map' : 'View map'}</button>}
-            <button className="trail-share" onClick={() => void shareTrail()}>Share this trail</button>
-            {mapOpen && mapLink && <button className="trail-share" onClick={() => void shareTrail(true)}>Share full map</button>}
-            {shareStatus && <p role="status">{shareStatus}</p>}
-            {shareLink && <input aria-label="Trail link" value={shareLink} readOnly onFocus={event => event.currentTarget.select()} />}
+            <button className="trail-share" aria-expanded={shareOpen} aria-controls="trail-share-preview"
+              onClick={() => setShareOpen(value => !value)}>{shareOpen ? 'Hide share preview' : 'Share this trail'}</button>
+          </div>
+          {featured && !shareOpen && <button className="trail-share" onClick={event => navigate([...trail, featured], event)}>
+            Explore featured find · {featured.title}
+          </button>}
+          <div id="trail-share-preview" hidden={!shareOpen}>
+            <div className="share-preview">
+              <div className="share-preview-route">
+                <span>{trail[0].title}</span>
+                {trail.length > 1 && <><Icon type="arrow" /><strong>{active.title}</strong></>}
+              </div>
+              {featured && <p>Featured find · <strong>{featured.title}</strong></p>}
+              {(branch?.picks.length ?? 0) > 0 && <details className="share-find">
+                <summary>Choose a featured find</summary>
+                <div>{branch?.picks.map(pick => <button type="button" className="playlist-quiet" key={pick.id}
+                  aria-pressed={featured?.id === pick.id} onClick={() => setFeatured(current => current?.id === pick.id ? undefined : pick)}>
+                  {pick.title}
+                </button>)}</div>
+              </details>}
+              <div className="share-preview-actions">
+                <button className="deeper" type="button" onClick={() => void shareTrail()}>Copy trail link</button>
+                {mapLink && <button className="playlist-quiet" type="button" onClick={() => void shareTrail(true)}>Copy full map</button>}
+              </div>
+              {shareStatus && <p role="status">{shareStatus}</p>}
+              {shareLink && <input aria-label="Trail link" value={shareLink} readOnly onFocus={event => event.currentTarget.select()} />}
+            </div>
           </div>
           <div id="discovery-map" hidden={!mapOpen}>
             {mapOpen && <TrailMap nodes={visibleMap} current={trail} visit={navigate} />}
@@ -649,6 +748,10 @@ function App() {
           <button className="random-button" onClick={pickRandom} disabled={randomizing}>
             <Icon type="shuffle" /> {randomizing ? 'Picking an artist…' : 'Random artist'}
           </button>
+          {resume && <button type="button" className="resume-trail" onClick={event => {
+            setMap(previous => resume.nodes.length && !previous.length ? resume.nodes : previous);
+            navigate(resume.path, event);
+          }}>Resume · {resume.path.at(-1)?.title} <Icon type="arrow" /></button>}
           {randomError && <p role="alert">{randomError}</p>}
         </div>
         <RecordGrooves />

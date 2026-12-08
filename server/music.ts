@@ -63,6 +63,9 @@ async function json<T>(base: string, path: string, params: Record<string, string
   const url = new URL(path, base);
   url.search = new URLSearchParams(params).toString();
   const requestBody = body ? JSON.stringify(body) : undefined;
+  const reusableMetadata = base === musicBrainz && (
+    params.inc === 'url-rels+tags' || (path === 'artist' && /(?:^arid:|tag:")/.test(params.query ?? ''))
+  );
   return remember(url.href + (requestBody ?? ''), async () => {
     if (base === musicBrainz) await waitForCatalog(priority);
     const response = await fetch(url, {
@@ -79,7 +82,7 @@ async function json<T>(base: string, path: string, params: Record<string, string
     if (response.status === 429 || response.status === 503) throw new BusyError();
     if (!response.ok) throw new Error('Provider request failed');
     return await response.json() as T;
-  });
+  }, reusableMetadata ? () => 30 * 60_000 : undefined);
 }
 
 type Tag = { name: string; count: number };
@@ -866,8 +869,11 @@ export async function musicApi(request: Request): Promise<Response> {
       if (refining && !process.env.GROQ_API_KEY) {
         return Response.json({ error: 'Deep-cut refinement is unavailable.' }, { status: 503 });
       }
-      const discovery = await remember('branch:' + JSON.stringify([kind, id, omit]), () => branch(kind, id, omit),
-        value => value.picks.some(pick => pick.deepCut) ? 5 * 60_000 : 10_000);
+      const discovery = await remember('branch:' + JSON.stringify([kind, id, [...new Set(omit)].sort()]), () => branch(kind, id, omit),
+        value => {
+          const deepCuts = value.picks.filter(pick => pick.deepCut).length;
+          return deepCuts >= 3 ? 30 * 60_000 : deepCuts > 0 ? 5 * 60_000 : 10_000;
+        });
       if (refining) {
         const title = params.get('title')?.trim().slice(0, 200);
         const artist = params.get('artist')?.trim().slice(0, 200) ?? '';
@@ -891,10 +897,15 @@ export async function musicApi(request: Request): Promise<Response> {
     } else {
       return Response.json({ error: 'Invalid music lookup.' }, { status: 400 });
     }
-    const weakBranch = action === 'branch' && !(result as Branch).picks.some(pick => pick.deepCut);
-    const cacheControl = weakBranch ? 'no-store' : action === 'tracks' || action === 'branch'
-      ? 'public, max-age=120, s-maxage=300, stale-while-revalidate=600'
-      : 'public, max-age=60, s-maxage=120';
+    let cacheControl = 'public, max-age=60, s-maxage=120';
+    if (action === 'branch') {
+      const deepCuts = (result as Branch).picks.filter(pick => pick.deepCut).length;
+      cacheControl = deepCuts >= 3
+        ? 'public, max-age=120, s-maxage=21600, stale-while-revalidate=86400, stale-if-error=86400'
+        : deepCuts > 0 ? 'public, max-age=120, s-maxage=300, stale-while-revalidate=600' : 'no-store';
+    } else if (action === 'tracks') {
+      cacheControl = 'public, max-age=120, s-maxage=300, stale-while-revalidate=600';
+    }
     return Response.json(result, { headers: { 'Cache-Control': cacheControl } });
   } catch (error) {
     const busy = error instanceof BusyError;

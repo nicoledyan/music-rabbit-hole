@@ -110,6 +110,14 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
   const [miniControls, setMiniControls] = useState(false);
   const [mini, setMini] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const exportButton = useRef<HTMLButtonElement>(null);
+  const exportHeading = useRef<HTMLHeadingElement>(null);
+  function toggleExport(open: boolean) {
+    setExportOpen(open);
+    const element = dialog.current;
+    if (element) element.scrollTop = 0;
+    requestAnimationFrame(() => (open ? exportHeading.current : exportButton.current)?.focus({ preventScroll: true }));
+  }
   const isQueue = view.kind === 'playlist';
   const queueIndex = saved.findIndex(item => item.track.id === playing?.id);
   const preferredSource = useRef<Service | undefined>(undefined);
@@ -121,6 +129,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     if (element?.open) element.close();
     element?.showModal();
     setMini(false);
+    setExportOpen(false);
   }
 
   useEffect(reopen, [openRequest]);
@@ -138,6 +147,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     flushSync(() => {
       setMiniControls(false);
       setMini(true);
+      setExportOpen(false);
     });
     if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const to = element.getBoundingClientRect();
@@ -239,7 +249,8 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     }
   }
 
-  const compactSource = mini && !miniControls && embed?.service !== 'YouTube';
+  const showingExport = isQueue && exportOpen && !mini;
+  const compactSource = (showingExport || (mini && !miniControls)) && embed?.service !== 'YouTube';
 
   const controls = <div className="queue-controls" aria-label="Queue navigation" role="group">
     <button className="playlist-icon" type="button" aria-label="Previous track" disabled={queueIndex <= 0}
@@ -254,11 +265,13 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     return url ? [{ service, url }] : [];
   });
 
-  return <dialog className={isQueue ? 'playlist-dialog queue-dialog' + (mini ? ' queue-mini' : '') : 'playlist-dialog'}
-    ref={dialog} aria-labelledby={mini ? undefined : "playlist-heading"} aria-label={mini ? "Mini-player" : undefined} onCancel={event => { event.preventDefault(); dismiss(); }}>
+  return <dialog className={isQueue ? 'playlist-dialog queue-dialog' + (mini ? ' queue-mini' + (embed?.service === 'YouTube' ? ' queue-mini-video' : '') : '') : 'playlist-dialog'}
+    ref={dialog} aria-labelledby={mini ? undefined : "playlist-heading"} aria-label={mini ? "Mini-player" : undefined} onCancel={event => { event.preventDefault(); if (showingExport) toggleExport(false); else dismiss(); }}>
     <header className="playlist-head">
       <div>
-        <h2 id="playlist-heading">{artist?.title ?? (view.kind === 'track' ? 'Listen' : 'My playlist')}</h2>
+        <h2 id="playlist-heading" ref={exportHeading} tabIndex={-1}>
+          {showingExport ? 'Export playlist' : artist?.title ?? (view.kind === 'track' ? 'Listen' : 'My playlist')}
+        </h2>
         {view.kind === 'playlist' && saved.length > 0 && <p className="playlist-count-label">
           {saved.length} {saved.length === 1 ? 'track' : 'tracks'}
         </p>}
@@ -267,11 +280,11 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
         {view.kind !== 'playlist' && <button className="playlist-quiet" type="button" onClick={showPlaylist}>
           My playlist {saved.length > 0 && <span>{saved.length}</span>}
         </button>}
-        {view.kind === 'playlist' && saved.length > 0 && <button className="playlist-quiet" type="button"
+        {view.kind === 'playlist' && !showingExport && saved.length > 0 && <button className="playlist-quiet" type="button"
           onClick={() => setEditing(value => !value)}>{editing ? 'Done' : 'Edit'}</button>}
-        {isQueue && saved.length > 0 && <button className="playlist-quiet queue-export-toggle" type="button"
-          aria-expanded={exportOpen} aria-controls="queue-export" onClick={() => setExportOpen(value => !value)}>
-          Export
+        {isQueue && saved.length > 0 && <button ref={exportButton} className="playlist-quiet" type="button"
+          onClick={() => toggleExport(!showingExport)}>
+          {showingExport ? 'Back to queue' : 'Export'}
         </button>}
         <button type="button" className="playlist-icon" aria-label="Close playlist" onClick={dismiss}><Icon type="close" /></button>
       </div>
@@ -279,7 +292,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     {artist && (trackError
       ? <p role="alert">Couldn’t load tracks. <button onClick={() => setTrackRetry(value => value + 1)}>Try again</button></p>
       : !songs ? <p className="playlist-loading" role="status"><Rabbit hopping /> Finding tracks…</p> : !songs.length && <p>No tracks found for this artist.</p>)}
-    {isQueue && saved.length > 0 && <div id="queue-export" hidden={!exportOpen}>
+    {isQueue && saved.length > 0 && <div id="queue-export" hidden={!showingExport}>
       <PlaylistExport key={JSON.stringify(saved.map(item => item.track.id))} saved={saved}
         resolveLinks={async track => {
           const links = cleanTrackLinks(await loadLinks(track));
@@ -287,7 +300,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
           return links;
         }} />
     </div>}
-    {isQueue && saved.length > 0 && !playing && <section className="queue-deck">
+    {isQueue && saved.length > 0 && !playing && !showingExport && <section className="queue-deck">
       <span className="queue-record" aria-hidden="true" />
       <div className="queue-track"><strong>{saved[0].track.title}</strong><p>{saved[0].track.subtitle}</p></div>
       <button className="queue-start" type="button" onClick={() => stepQueue(1)}>
@@ -295,10 +308,10 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
       </button>
     </section>}
     {playing && <section className={isQueue ? 'playlist-player queue-deck queue-deck-active' : 'playlist-player'} ref={player}
-      tabIndex={-1} aria-label="Track player">
+      hidden={showingExport && embed?.service !== 'YouTube'} tabIndex={-1} aria-label="Track player">
       <div className="playlist-head playlist-now-playing">
         <div className={isQueue ? 'queue-track' : undefined}>
-          <h3>{playing.title}</h3><p>{playing.subtitle}</p>
+          <h3>{playing.title}</h3><p>{mini && embed?.service === 'YouTube' ? 'YouTube video' : playing.subtitle}</p>
         </div>
         {isQueue ? controls : saveButton(playing)}
         {isQueue && <div className="mini-actions">
@@ -326,16 +339,16 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
         More like this track <Icon type="arrow" />
       </button>}
       {isQueue && !mini && embed?.service === 'Apple Music' && <p className="queue-player-hint">Press play in Apple Music to start.</p>}
-      {choices.length > 1 && <div className="queue-sources" role="group" aria-label="Playback source">
-        {choices.map(choice => <button key={choice.service} type="button" className="playlist-quiet"
-          aria-pressed={embed?.service === choice.service} onClick={() => setEmbed(choice)}>{choice.service}</button>)}
-      </div>}
       {playError ? <p role="alert">Couldn’t find a listening link right now. <button onClick={() => setLinkRetry(value => value + 1)}>Try again</button></p>
         : !playLinks ? <p className="playlist-loading" role="status"><Rabbit hopping /> Finding a player…</p>
         : !Object.keys(playLinks).length ? <p>No listening link found.</p>
         : !choices.length && <p>This track can be opened using the listening links below.</p>}
       {!!Object.keys(playLinks ?? {}).length && <details className="playlist-direct">
-        <summary>Music service links</summary>
+        <summary>Sources{embed && <small>{embed.service}</small>}</summary>
+{choices.length > 1 && <div className="queue-sources" role="group" aria-label="Playback source">
+        {choices.map(choice => <button key={choice.service} type="button" className="playlist-quiet"
+          aria-pressed={embed?.service === choice.service} onClick={() => setEmbed(choice)}>{choice.service}</button>)}
+      </div>}
         {services.map(service => playLinks?.[service] && <a key={service}
           href={playLinks[service]} target="_blank" rel="noopener noreferrer">{service} ↗</a>)}
       </details>}
@@ -361,7 +374,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
         : services.map(service => artistLinks[service] && <a key={service}
           href={artistLinks[service]} target="_blank" rel="noopener noreferrer">{service} ↗</a>)}
     </details>}
-    {view.kind === 'playlist' && <>
+    {view.kind === 'playlist' && !showingExport && <>
       {saved.length === 0 ? <p className="playlist-empty"><Rabbit /> Save a track to start your playlist.</p> : <>
         {saved.length === playlistLimit && <p>Playlist is full.</p>}
         <h3 className="queue-heading" id="saved-queue-title">Queue</h3>
