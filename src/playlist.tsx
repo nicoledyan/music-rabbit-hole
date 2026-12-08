@@ -1,17 +1,22 @@
+import { PlatformIcon } from './platformIcon';
 import { flushSync } from 'react-dom';
 import { SpotifyFrame } from './spotifyFrame';
 import { YouTubeQueueFrame } from './youtubeQueue';
 import { PlaylistExport } from './playlistExport';
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import type { Links, Music, Service } from './music';
 import { Icon } from './icon';
 import { Rabbit } from './rabbit';
 import { cleanTrackLinks, embedFor, services } from './trackLinks';
 
+import { playlistLimit, playlistShareUrl, type sharedPlaylistFromHash } from './playlistShare';
+
+export { playlistLimit };
+
 const storageKey = 'rabbit-hole-playlist-v1';
-export const playlistLimit = 100;
 export type SavedTrack = { track: Music; links?: Links };
-export type PlaylistView = { kind: 'playlist' } | { kind: 'artist'; artist: Music } | { kind: 'track'; track: Music };
+export type PlaylistView = { kind: 'playlist' } | { kind: 'artist'; artist: Music } | { kind: 'track'; track: Music }
+  | NonNullable<ReturnType<typeof sharedPlaylistFromHash>>;
 
 export function readPlaylist(): SavedTrack[] {
   try {
@@ -48,23 +53,35 @@ type Props = {
   openRequest: number;
   view: PlaylistView;
   saved: SavedTrack[];
+  saveCopy: (tracks: SavedTrack[]) => string;
   close: () => void;
   showPlaylist: () => void;
+  rememberDiscovery: () => void;
+  restoreDiscovery: () => void;
   discover: (track: Music) => void;
   loadArtist: (artist: Music, signal: AbortSignal) => Promise<Music[]>;
   loadLinks: (track: Music) => Promise<Links>;
   save: (track: Music, links?: Links) => void;
   updateLinks: (id: string, links: Links) => void;
   remove: (id: string) => void;
-  move: (id: string, direction: number) => void;
+  clearPlaylist: () => void;
+  move: (id: string, targetId: string) => void;
+  restoreTrack: (item: SavedTrack, index: number) => boolean;
 };
 
-export function SaveTrackButton({ track, saved, full, save }: {
-  track: Music; saved: boolean; full: boolean; save: () => void;
+export function SaveTrackButton({ track, saved, full, save, unsave }: {
+  track: Music; saved: boolean; full: boolean; save: () => void; unsave?: () => void;
 }) {
-  return <button type="button" className="save-track" aria-disabled={saved || full}
-    aria-label={saved ? track.title + ' is in your playlist' : 'Add ' + track.title + ' to playlist'}
-    onClick={() => { if (!saved && !full) save(); }}>
+  return <button type="button" className="save-track" data-save-track={track.id}
+    aria-disabled={saved ? !unsave : full}
+    aria-pressed={unsave ? saved : undefined}
+    aria-label={unsave ? track.title + ' in playlist'
+      : saved ? track.title + ' is in your playlist' : 'Add ' + track.title + ' to playlist'}
+    title={saved && unsave ? 'Remove from playlist' : undefined}
+    onClick={() => {
+      if (saved) unsave?.();
+      else if (!full) save();
+    }}>
     <span key={saved ? 'check' : 'plus'} className={saved ? 'save-check' : undefined} aria-hidden="true">
       <Icon type={saved ? 'check' : 'plus'} />
     </span>
@@ -72,29 +89,19 @@ export function SaveTrackButton({ track, saved, full, save }: {
   </button>;
 }
 
-const platformIcons: Record<Service, string> = {
-  Spotify: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM7 15c3.4-1 6.7-.7 9.6 1a.8.8 0 0 1-.8 1.4c-2.5-1.5-5.4-1.8-8.4-.9a.8.8 0 0 1-.4-1.5Zm-.7-3.2c3.9-1.2 8.4-.8 11.6 1.2a.95.95 0 0 1-1 1.6c-2.8-1.7-6.6-2.1-10.1-1a.95.95 0 0 1-.5-1.8Zm-.5-3.5c4.5-1.3 9.7-.9 13.4 1.3a1.1 1.1 0 1 1-1.1 1.9C15 9.6 10.3 9.2 6.4 10.4a1.1 1.1 0 1 1-.6-2.1Z',
-  'Apple Music': 'M3 7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V7Zm13.5-.4-6 1.4v6.3c-1.5-.3-3.3.5-3.3 1.8 0 1 1 1.5 2.1 1.3 1.4-.2 2.3-1 2.3-2.2V10l3.8-.9v4.1c-1.5-.3-3.3.5-3.3 1.8 0 1 1 1.5 2.1 1.3 1.4-.2 2.3-1 2.3-2.2V6.6Z',
-  SoundCloud: 'M2 12h1v4H2zm2-2h1v7H4zm2-1h1v8H6zm2-1h1v9H8zm2-1a5.5 5.5 0 0 1 8.6 4.4 2.9 2.9 0 1 1 .7 5.6H10Z',
-  YouTube: 'M21.6 7.1a2.6 2.6 0 0 0-1.8-1.9C18 4.8 12 4.8 12 4.8s-6 0-7.8.4a2.6 2.6 0 0 0-1.8 1.9 27 27 0 0 0 0 9.8 2.6 2.6 0 0 0 1.8 1.9c1.8.4 7.8.4 7.8.4s6 0 7.8-.4a2.6 2.6 0 0 0 1.8-1.9 27 27 0 0 0 0-9.8ZM10 15.5v-7l6 3.5-6 3.5Z',
-};
-
 function SavedTrackTitle({ track, links }: SavedTrack) {
   const available = services.filter(service => links?.[service]);
   return <span className="saved-track-title">
     <strong>{track.title}</strong>
     <small>{track.subtitle}</small>
     {available.length > 0 && <span className="saved-track-platforms">
-      {available.map(service => <svg key={service} viewBox="0 0 24 24" role="img" aria-label={service}>
-        <title>{service}</title>
-        <path fill="currentColor" fillRule="evenodd" d={platformIcons[service]} />
-      </svg>)}
+      {available.map(service => <PlatformIcon key={service} service={service} />)}
     </span>}
   </span>;
 }
 
-export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, discover, loadArtist, loadLinks, save, updateLinks, remove, move }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
+export function PlaylistDialog({ view, saved: localSaved, saveCopy, openRequest, close, showPlaylist, rememberDiscovery, restoreDiscovery, discover, loadArtist, loadLinks, save, updateLinks, remove, move, restoreTrack, clearPlaylist }: Props) {
+  const dialog = useRef<HTMLElement>(null);
   const player = useRef<HTMLElement>(null);
   const [songs, setSongs] = useState<Music[] | null>(null);
   const [trackError, setTrackError] = useState(false);
@@ -106,33 +113,93 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
   const [playLinks, setPlayLinks] = useState<Links | null>(null);
   const [playError, setPlayError] = useState(false);
   const [embed, setEmbed] = useState<{ service: Service; url: string } | null>(null);
-  const [editing, setEditing] = useState(false);
+  const [drag, setDrag] = useState<{ id: string; targetId: string } | null>(null);
+  const dragPointer = useRef<number | null>(null);
+  const [removed, setRemoved] = useState<{ item: SavedTrack; index: number } | null>(null);
+  const [queueStatus, setQueueStatus] = useState('');
+  const undoButton = useRef<HTMLButtonElement>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const clearButton = useRef<HTMLButtonElement>(null);
+  const cancelClearButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (confirmClear) cancelClearButton.current?.focus();
+  }, [confirmClear]);
   const [miniControls, setMiniControls] = useState(false);
   const [mini, setMini] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const exportButton = useRef<HTMLButtonElement>(null);
   const exportHeading = useRef<HTMLHeadingElement>(null);
   function toggleExport(open: boolean) {
+    setConfirmClear(false);
     setExportOpen(open);
     const element = dialog.current;
     if (element) element.scrollTop = 0;
     requestAnimationFrame(() => (open ? exportHeading.current : exportButton.current)?.focus({ preventScroll: true }));
   }
-  const isQueue = view.kind === 'playlist';
+  const ownQueue = view.kind === 'playlist';
+  const shared = view.kind === 'shared' ? view : null;
+  const isQueue = ownQueue || !!shared;
+  const saved = shared?.tracks ?? localSaved;
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareName, setShareName] = useState('Music Rabbit Hole');
+  const [shareLink, setShareLink] = useState('');
+  const [shareStatus, setShareStatus] = useState('');
+  const [copyToast, setCopyToast] = useState(0);
+
+  useEffect(() => {
+    if (!copyToast) return;
+    const timeout = window.setTimeout(() => setCopyToast(0), 2600);
+    return () => window.clearTimeout(timeout);
+  }, [copyToast]);
+
+  async function sharePlaylist() {
+    const link = playlistShareUrl(window.location.href, shareName, saved);
+    if (!link) {
+      setShareLink('');
+      setShareStatus('This playlist is too long for a share link.');
+      return;
+    }
+    setShareLink('');
+    try {
+      await navigator.clipboard.writeText(link);
+      setShareStatus('');
+      setCopyToast(value => value + 1);
+    } catch {
+      setCopyToast(0);
+      setShareLink(link);
+      setShareStatus('Copy the link below.');
+    }
+  }
   const queueIndex = saved.findIndex(item => item.track.id === playing?.id);
   const preferredSource = useRef<Service | undefined>(undefined);
   const storedLinks = useRef<Links | undefined>(undefined);
   const artist = view.kind === 'artist' ? view.artist : null;
 
+  useEffect(() => {
+    if (dialog.current instanceof HTMLDialogElement && !dialog.current.open) dialog.current.showModal();
+    if (isQueue) {
+      setMini(false);
+      setExportOpen(false);
+      setShareOpen(false);
+      setConfirmClear(false);
+      setShareStatus('');
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+        exportHeading.current?.focus({ preventScroll: true });
+      });
+    }
+  }, [isQueue, openRequest]);
+
   function reopen() {
-    const element = dialog.current;
-    if (element?.open) element.close();
-    element?.showModal();
+    rememberDiscovery();
     setMini(false);
     setExportOpen(false);
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      exportHeading.current?.focus({ preventScroll: true });
+    });
   }
-
-  useEffect(reopen, [openRequest]);
 
   function dismiss() {
     if (!isQueue || !embed) {
@@ -142,10 +209,9 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     const element = dialog.current;
     if (!element) return;
     const from = element.getBoundingClientRect();
-    element.close();
-    element.show();
     flushSync(() => {
       setMiniControls(false);
+      setConfirmClear(false);
       setMini(true);
       setExportOpen(false);
     });
@@ -157,7 +223,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
         { transform: 'none', opacity: 1 },
       ], { duration: 325, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' });
     }
-    element.querySelector<HTMLButtonElement>('.mini-expand')?.focus({ preventScroll: true });
+    restoreDiscovery();
   }
 
   useEffect(() => {
@@ -218,9 +284,25 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     return () => { current = false; };
   }, [playing, loadLinks, updateLinks, linkRetry]);
 
+  function undoRemoval() {
+    if (!removed) return;
+    const { item, index } = removed;
+    if (!restoreTrack(item, index)) {
+      setQueueStatus('Unable to restore this track. Check if it is already saved or your playlist is full.');
+      return;
+    }
+    setQueueStatus('Restored ' + item.track.title + '.');
+    setRemoved(null);
+    const id = CSS.escape(item.track.id);
+    requestAnimationFrame(() => dialog.current?.querySelector<HTMLButtonElement>(
+      '[data-queue-track="' + id + '"] .queue-remove',
+    )?.focus({ preventScroll: true }));
+  }
+
   function saveButton(track: Music) {
-    return <SaveTrackButton track={track} saved={saved.some(item => item.track.id === track.id)}
-      full={saved.length >= playlistLimit}
+    return <SaveTrackButton track={track} saved={localSaved.some(item => item.track.id === track.id)}
+      full={localSaved.length >= playlistLimit}
+      unsave={() => remove(track.id)}
       save={() => save(track, playing?.id === track.id ? playLinks ?? undefined : undefined)} />;
   }
 
@@ -249,7 +331,7 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     }
   }
 
-  const showingExport = isQueue && exportOpen && !mini;
+  const showingExport = ownQueue && exportOpen && !mini;
   const compactSource = (showingExport || (mini && !miniControls)) && embed?.service !== 'YouTube';
 
   const controls = <div className="queue-controls" aria-label="Queue navigation" role="group">
@@ -265,34 +347,74 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
     return url ? [{ service, url }] : [];
   });
 
-  return <dialog className={isQueue ? 'playlist-dialog queue-dialog' + (mini ? ' queue-mini' + (embed?.service === 'YouTube' ? ' queue-mini-video' : '') : '') : 'playlist-dialog'}
-    ref={dialog} aria-labelledby={mini ? undefined : "playlist-heading"} aria-label={mini ? "Mini-player" : undefined} onCancel={event => { event.preventDefault(); if (showingExport) toggleExport(false); else dismiss(); }}>
-    <header className="playlist-head">
+  const removalFeedback = <div className="queue-feedback">
+    <p role="status">{queueStatus}</p>
+    {removed && <button ref={undoButton} className="playlist-quiet" type="button" onClick={undoRemoval}>Undo</button>}
+  </div>;
+
+  const Surface = isQueue ? 'section' : 'dialog';
+  const Content = isQueue ? Fragment : 'div';
+  return <Surface className={isQueue ? 'playlist-dialog queue-dialog' + (mini
+    ? ' queue-mini' + (embed?.service === 'YouTube' ? ' queue-mini-video' : '') : ' queue-page') : 'playlist-dialog'}
+    ref={element => { dialog.current = element; }} aria-labelledby={mini ? undefined : "playlist-heading"}
+    aria-label={mini ? "Mini-player" : undefined} onCancel={event => { event.preventDefault(); dismiss(); }}>
+    {isQueue && !mini && <button type="button" className="playlist-quiet queue-back" onClick={dismiss}>
+      <Icon type="arrow" /> Back to discovery
+    </button>}
+    <header className={isQueue ? 'playlist-head' : 'playlist-head listen-head'}>
       <div>
         <h2 id="playlist-heading" ref={exportHeading} tabIndex={-1}>
-          {showingExport ? 'Export playlist' : artist?.title ?? (view.kind === 'track' ? 'Listen' : 'My playlist')}
+          {showingExport ? 'Send to Apple Music or Spotify' : shared?.name ?? artist?.title ?? (view.kind === 'track' ? 'Listen' : 'My playlist')}
         </h2>
-        {view.kind === 'playlist' && saved.length > 0 && <p className="playlist-count-label">
-          {saved.length} {saved.length === 1 ? 'track' : 'tracks'}
-        </p>}
       </div>
       <div className="playlist-toolbar">
-        {view.kind !== 'playlist' && <button className="playlist-quiet" type="button" onClick={showPlaylist}>
-          My playlist {saved.length > 0 && <span>{saved.length}</span>}
+        {!isQueue && <button className="playlist-quiet" type="button" onClick={showPlaylist}>
+          My playlist
         </button>}
-        {view.kind === 'playlist' && !showingExport && saved.length > 0 && <button className="playlist-quiet" type="button"
-          onClick={() => setEditing(value => !value)}>{editing ? 'Done' : 'Edit'}</button>}
-        {isQueue && saved.length > 0 && <button ref={exportButton} className="playlist-quiet" type="button"
-          onClick={() => toggleExport(!showingExport)}>
-          {showingExport ? 'Back to queue' : 'Export'}
-        </button>}
-        <button type="button" className="playlist-icon" aria-label="Close playlist" onClick={dismiss}><Icon type="close" /></button>
+        {ownQueue && showingExport && <button ref={exportButton} className="playlist-quiet" type="button"
+          onClick={() => toggleExport(false)}>Back to playlist</button>}
+        {!isQueue && <button type="button" className="playlist-icon" aria-label="Close listen" onClick={dismiss}><Icon type="close" /></button>}
       </div>
     </header>
+    <Content {...(isQueue ? {} : { className: 'listen-body' })}>
+    {!mini && !showingExport && saved.length > 0 && isQueue && <div className="queue-actions">
+      {ownQueue && <>
+        <button className="queue-text-action" type="button" aria-expanded={shareOpen} aria-controls={shareOpen ? 'playlist-share' : undefined}
+          onClick={() => { setShareOpen(value => !value); setShareLink(''); setShareStatus(''); setCopyToast(0); }}>
+          <Icon type="share" /> Share playlist
+        </button>
+        <button className="queue-text-action" ref={exportButton} type="button" onClick={() => { setShareOpen(false); toggleExport(true); }}>
+          <Icon type="send" /> Send to Apple Music or Spotify
+        </button>
+      </>}
+      {shared && <button type="button" onClick={() => setShareStatus(saveCopy(shared.tracks))}>
+        <Icon type="plus" /> Save a copy
+      </button>}
+      {!playing && <button className="queue-start" type="button" onClick={() => stepQueue(1)}>
+        <Icon type="play" /> Play playlist
+      </button>}
+    </div>}
+    {ownQueue && shareOpen && !mini && !showingExport && <form className="playlist-share" id="playlist-share"
+      onSubmit={event => { event.preventDefault(); void sharePlaylist(); }}>
+      <label htmlFor="playlist-share-name">Playlist name</label>
+      <input id="playlist-share-name" aria-describedby="playlist-share-note" value={shareName} maxLength={80} required
+        onChange={event => { setShareName(event.target.value); setShareLink(''); setShareStatus(''); setCopyToast(0); }} />
+      <div className="playlist-copy-action">
+        <button type="submit" disabled={!shareName.trim()}>Copy link</button>
+        <div className="playlist-copy-toast-region" role="status">
+          {copyToast > 0 && <span key={copyToast} className="playlist-copy-toast"><Icon type="check" /> Link copied</span>}
+        </div>
+      </div>
+      <p id="playlist-share-note">Anyone with the link can open this copy.</p>
+      <p className="playlist-copy-status" role="status">{shareStatus}</p>
+      {shareLink && <input className="playlist-share-link" aria-label="Playlist share link" readOnly value={shareLink}
+        onFocus={event => event.currentTarget.select()} />}
+    </form>}
+    {!mini && !showingExport && shared && <p className="playlist-share-status" role="status">{shareStatus}</p>}
     {artist && (trackError
       ? <p role="alert">Couldn’t load tracks. <button onClick={() => setTrackRetry(value => value + 1)}>Try again</button></p>
       : !songs ? <p className="playlist-loading" role="status"><Rabbit hopping /> Finding tracks…</p> : !songs.length && <p>No tracks found for this artist.</p>)}
-    {isQueue && saved.length > 0 && <div id="queue-export" hidden={!showingExport}>
+    {ownQueue && saved.length > 0 && <div id="queue-export" hidden={!showingExport}>
       <PlaylistExport key={JSON.stringify(saved.map(item => item.track.id))} saved={saved}
         resolveLinks={async track => {
           const links = cleanTrackLinks(await loadLinks(track));
@@ -300,13 +422,6 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
           return links;
         }} />
     </div>}
-    {isQueue && saved.length > 0 && !playing && !showingExport && <section className="queue-deck">
-      <span className="queue-record" aria-hidden="true" />
-      <div className="queue-track"><strong>{saved[0].track.title}</strong><p>{saved[0].track.subtitle}</p></div>
-      <button className="queue-start" type="button" onClick={() => stepQueue(1)}>
-        <Icon type="play" /> Play first track
-      </button>
-    </section>}
     {playing && <section className={isQueue ? 'playlist-player queue-deck queue-deck-active' : 'playlist-player'} ref={player}
       hidden={showingExport && embed?.service !== 'YouTube'} tabIndex={-1} aria-label="Track player">
       <div className="playlist-head playlist-now-playing">
@@ -341,7 +456,10 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
       {isQueue && !mini && embed?.service === 'Apple Music' && <p className="queue-player-hint">Press play in Apple Music to start.</p>}
       {playError ? <p role="alert">Couldn’t find a listening link right now. <button onClick={() => setLinkRetry(value => value + 1)}>Try again</button></p>
         : !playLinks ? <p className="playlist-loading" role="status"><Rabbit hopping /> Finding a player…</p>
-        : !Object.keys(playLinks).length ? <p>No listening link found.</p>
+        : !Object.keys(playLinks).length ? <p>No listening link found. <button type="button" onClick={() => {
+          setPlayLinks(null);
+          setLinkRetry(value => value + 1);
+        }}>Check again</button></p>
         : !choices.length && <p>This track can be opened using the listening links below.</p>}
       {!!Object.keys(playLinks ?? {}).length && <details className="playlist-direct">
         <summary>Sources{embed && <small>{embed.service}</small>}</summary>
@@ -374,34 +492,101 @@ export function PlaylistDialog({ view, saved, openRequest, close, showPlaylist, 
         : services.map(service => artistLinks[service] && <a key={service}
           href={artistLinks[service]} target="_blank" rel="noopener noreferrer">{service} ↗</a>)}
     </details>}
-    {view.kind === 'playlist' && !showingExport && <>
+    {isQueue && !showingExport && <>
+      {ownQueue && removalFeedback}
       {saved.length === 0 ? <p className="playlist-empty"><Rabbit /> Save a track to start your playlist.</p> : <>
-        {saved.length === playlistLimit && <p>Playlist is full.</p>}
-        <h3 className="queue-heading" id="saved-queue-title">Queue</h3>
-        <ol className="playlist-tracks saved-tracks" aria-labelledby="saved-queue-title">{saved.map(({ track, links }, index) =>
-          <li key={track.id} className={playing?.id === track.id ? 'track-selected' : undefined}>
-            {editing ? <SavedTrackTitle track={track} links={links} />
-              : <button className="saved-track-play" onClick={() => selectTrack(track)}
-                aria-label={'Listen to ' + track.title} aria-current={playing?.id === track.id ? 'true' : undefined}
-                aria-description={services.filter(service => links?.[service]).join(', ') || undefined}>
-                <span className="track-play-icon" aria-hidden="true">
-                  {playing?.id === track.id ? <Icon type="headphones" /> : index + 1}
-                </span>
-                <SavedTrackTitle track={track} links={links} />
-              </button>}
-            {editing && <div className="saved-track-tools">
-              <button className="playlist-icon" onClick={() => move(track.id, -1)} disabled={index === 0} aria-label={'Move ' + track.title + ' up'}>
-                <Icon type="up" />
-              </button>
-              <button className="playlist-icon" onClick={() => move(track.id, 1)} disabled={index === saved.length - 1} aria-label={'Move ' + track.title + ' down'}>
-                <Icon type="down" />
-              </button>
-              <button className="playlist-quiet" onClick={() => { if (playing?.id === track.id) setPlaying(null); remove(track.id); }}
-                aria-label={'Remove ' + track.title}>Remove</button>
-            </div>}
+        {ownQueue && saved.length === playlistLimit && <p>Playlist is full.</p>}
+        <ol className="playlist-tracks saved-tracks" aria-label="Playlist tracks">{saved.map(({ track, links }, index) =>
+          <li key={track.id} data-queue-track={track.id}
+            className={playing?.id === track.id ? 'track-selected' : undefined}
+            data-dragging={drag?.id === track.id || undefined}
+            data-drop={drag?.targetId === track.id && drag.id !== track.id
+              ? index > saved.findIndex(item => item.track.id === drag.id) ? 'after' : 'before' : undefined}>
+            {ownQueue && saved.length > 1 && <button type="button" className="playlist-icon queue-grip"
+              aria-label={'Reorder ' + track.title} aria-description="Drag or use the Up and Down arrow keys."
+              title="Drag to reorder" onKeyDown={event => {
+                if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                event.preventDefault();
+                const target = index + (event.key === 'ArrowUp' ? -1 : 1);
+                if (!saved[target]) return;
+                move(track.id, saved[target].track.id);
+                setQueueStatus('Moved ' + track.title + ' to position ' + (target + 1) + '.');
+              }}
+              onPointerDown={event => {
+                if (event.button !== 0 || dragPointer.current !== null) return;
+                dragPointer.current = event.pointerId;
+                event.currentTarget.setPointerCapture(event.pointerId);
+                setDrag({ id: track.id, targetId: track.id });
+              }}
+              onPointerMove={event => {
+                if (dragPointer.current !== event.pointerId) return;
+                const targetId = document.elementFromPoint(event.clientX, event.clientY)
+                  ?.closest<HTMLElement>('[data-queue-track]')?.dataset.queueTrack;
+                setDrag({ id: track.id, targetId: targetId ?? track.id });
+              }}
+              onPointerUp={event => {
+                if (dragPointer.current !== event.pointerId) return;
+                const targetId = document.elementFromPoint(event.clientX, event.clientY)
+                  ?.closest<HTMLElement>('[data-queue-track]')?.dataset.queueTrack;
+                const target = saved.findIndex(item => item.track.id === targetId);
+                if (target >= 0 && target !== index) {
+                  move(track.id, saved[target].track.id);
+                  setQueueStatus('Moved ' + track.title + ' to position ' + (target + 1) + '.');
+                }
+                dragPointer.current = null;
+                setDrag(null);
+              }}
+              onLostPointerCapture={() => { dragPointer.current = null; setDrag(null); }}>
+              <Icon type="grip" />
+            </button>}
+            <button type="button" className="saved-track-play" onClick={() => selectTrack(track)}
+              aria-label={'Listen to ' + track.title} aria-current={playing?.id === track.id ? 'true' : undefined}
+              aria-description={services.filter(service => links?.[service]).join(', ') || undefined}>
+              <span className="track-play-icon" aria-hidden="true">
+                {playing?.id === track.id ? <Icon type="headphones" /> : index + 1}
+              </span>
+              <SavedTrackTitle track={track} links={links} />
+            </button>
+            {ownQueue && <button className="playlist-icon queue-remove" type="button" title="Remove track"
+              aria-label={'Remove ' + track.title} onClick={() => {
+                if (playing?.id === track.id) { setPlaying(null); setEmbed(null); }
+                setRemoved({ item: { track, links }, index });
+                setQueueStatus('Removed ' + track.title + '.');
+                remove(track.id);
+                requestAnimationFrame(() => undoButton.current?.focus({ preventScroll: true }));
+              }}><Icon type="trash" /></button>}
           </li>,
         )}</ol>
       </>}
+      {ownQueue && !mini && saved.length > 0 && <div className="playlist-clear">
+        {confirmClear ? <div role="group" aria-label="Confirm clear playlist">
+          <p>Remove all tracks from My playlist?</p>
+          <div className="playlist-clear-actions">
+            <button ref={cancelClearButton} type="button" className="playlist-quiet" onClick={() => {
+              setConfirmClear(false);
+              requestAnimationFrame(() => clearButton.current?.focus());
+            }}>Cancel</button>
+            <button type="button" className="playlist-quiet playlist-clear-confirm" onClick={() => {
+              clearPlaylist();
+              setPlaying(null);
+              setEmbed(null);
+              setPlayLinks(null);
+              storedLinks.current = undefined;
+              setRemoved(null);
+              setConfirmClear(false);
+              setShareOpen(false);
+              setShareLink('');
+              setShareStatus('');
+              setCopyToast(0);
+              setQueueStatus('Playlist cleared.');
+              requestAnimationFrame(() => exportHeading.current?.focus());
+            }}>Remove all tracks</button>
+          </div>
+        </div> : <button ref={clearButton} type="button" className="playlist-quiet" onClick={() => setConfirmClear(true)}>
+          <Icon type="trash" /> Clear playlist
+        </button>}
+      </div>}
     </>}
-  </dialog>;
+    </Content>
+  </Surface>;
 }

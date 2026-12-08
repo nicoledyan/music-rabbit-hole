@@ -67,6 +67,38 @@ async function spotifyImport(request: Request) {
   }
 }
 
+type AppleRequest = (path: string, options?: RequestInit) => Promise<Response>;
+type ApplePlaylist = { id: string; attributes?: { name?: string; canEdit?: boolean; dateAdded?: string } };
+type AppleTrack = { id: string; type?: string; attributes?: { playParams?: { catalogId?: string } } };
+const libraryPlaylists = '/v1/me/library/playlists';
+const playlistIdPattern = /^[a-zA-Z0-9._-]{1,180}$/;
+
+async function appleData<T>(request: AppleRequest, path: string): Promise<T> {
+  const response = await request(path);
+  if (!response.ok) throw Object.assign(new Error('Apple Music lookup failed'), { status: response.status });
+  return response.json();
+}
+
+async function applePages<T>(request: AppleRequest, path: string): Promise<T[]> {
+  const results: T[] = [];
+  let next: string | undefined = path;
+  const visited = new Set<string>();
+  while (next) {
+    const url = new URL(next, 'https://api.music.apple.com');
+    if (url.origin !== 'https://api.music.apple.com' || url.pathname !== path || url.username || url.password
+      || visited.has(url.href) || visited.size >= 50) throw new Error('Couldn’t read all Apple Music results');
+    visited.add(url.href);
+    const page: { data: T[]; next?: string } = await appleData(request, url.pathname + url.search);
+    results.push(...page.data);
+    next = page.next;
+  }
+  return results;
+}
+
+function normalizedName(name: string) {
+  return name.trim().normalize('NFC').toLowerCase();
+}
+
 export async function playlistApi(request: Request) {
   const url = new URL(request.url);
   if (url.searchParams.has('spotify-import')) return spotifyImport(request);
@@ -93,25 +125,40 @@ export async function playlistApi(request: Request) {
   let ids: unknown;
   let name: unknown;
   let action: unknown;
+  let destination: unknown;
   try {
     const raw = await request.text();
     if (raw.length > appleBodyLimit) return fail('Playlist request is too large.', 413);
-    ({ ids, name, action } = JSON.parse(raw));
+    ({ ids, name, action, destination } = JSON.parse(raw));
   } catch {
     return fail('Invalid playlist request.', 400);
   }
-  if (!Array.isArray(ids) || !ids.length || ids.length > 100
-    || !ids.every(id => typeof id === 'string' && /^\d{1,20}$/.test(id))) {
+  if (action !== 'find' && (!Array.isArray(ids) || !ids.length || ids.length > 100
+    || !ids.every(id => typeof id === 'string' && /^\d{1,20}$/.test(id)))) {
     return fail('Choose tracks with Apple Music links.', 400);
   }
-  if (action !== 'check' && (action !== 'save' || typeof name !== 'string' || !name.trim() || name.length > 100)) {
+  if (action !== 'check' && action !== 'save' && action !== 'find' && action !== 'append') {
+    return fail('Invalid playlist action.', 400);
+  }
+  if (action !== 'check' && (typeof name !== 'string' || !name.trim() || name.length > 100)) {
     return fail('Enter a playlist name.', 400);
   }
+  if (action === 'append' && (typeof destination !== 'string' || !playlistIdPattern.test(destination)
+    || destination === '.' || destination === '..')) return fail('Choose an Apple Music playlist.', 400);
   try {
     const headers = { Authorization: 'Bearer ' + developerToken(apple), 'Music-User-Token': token, 'Content-Type': 'application/json' };
     const requestApple = (path: string, options?: RequestInit) => fetch('https://api.music.apple.com' + path, {
       ...options, headers, redirect: 'error', signal: AbortSignal.timeout(15_000),
     });
+    const title = typeof name === 'string' ? name.trim() : '';
+    if (action === 'find') {
+      const playlists = await applePages<ApplePlaylist>(requestApple, libraryPlaylists);
+      return reply({ destinations: playlists.flatMap(({ id, attributes }) =>
+        attributes?.canEdit === true && typeof id === 'string' && playlistIdPattern.test(id)
+          && typeof attributes.name === 'string' && normalizedName(attributes.name) === normalizedName(title)
+          ? [{ id, name: attributes.name, dateAdded: attributes.dateAdded }] : []) });
+    }
+    if (!Array.isArray(ids)) return fail('Choose tracks with Apple Music links.', 400);
     const storefrontResponse = await requestApple('/v1/me/storefront');
     if (storefrontResponse.status === 401 || storefrontResponse.status === 403) {
       return fail('Apple Music couldn’t authorize the export. Check your Apple Music subscription and reconnect.', 401);
@@ -127,10 +174,30 @@ export async function playlistApi(request: Request) {
     const available = new Set(songs.map(song => song.id));
     const eligible = ids.filter(id => available.has(id));
     if (action === 'check' || eligible.length !== ids.length) return reply({ available: eligible });
+    if (action === 'append' && typeof destination === 'string') {
+      const path = libraryPlaylists + '/' + encodeURIComponent(destination);
+      const playlist = (await appleData<{ data: ApplePlaylist[] }>(requestApple, path)).data[0];
+      if (playlist?.attributes?.canEdit !== true || typeof playlist.attributes.name !== 'string'
+        || normalizedName(playlist.attributes.name) !== normalizedName(title)) {
+        return fail('The selected playlist changed. Look it up again.', 409);
+      }
+      const tracks = await applePages<AppleTrack>(requestApple, path + '/tracks');
+      const existing = new Set(tracks.flatMap(track => track.attributes?.playParams?.catalogId
+        ? [track.attributes.playParams.catalogId] : track.type === 'songs' ? [track.id] : []));
+      const fresh = [...new Set(eligible)].filter(id => !existing.has(id));
+      if (fresh.length) {
+        const response = await requestApple(path + '/tracks', {
+          method: 'POST',
+          body: JSON.stringify({ data: fresh.map(id => ({ id, type: 'songs' })) }),
+        });
+        if (!response.ok) throw Object.assign(new Error('Apple Music could not add tracks'), { status: response.status });
+      }
+      return reply({ id: destination, count: fresh.length, skipped: eligible.length - fresh.length });
+    }
     const response = await requestApple('/v1/me/library/playlists', {
       method: 'POST',
       body: JSON.stringify({
-        attributes: { name: typeof name === 'string' ? name.trim() : '', isPublic: false },
+        attributes: { name: title, isPublic: false },
         relationships: { tracks: { data: ids.map(id => ({ id, type: 'songs' })) } },
       }),
     });
@@ -140,7 +207,11 @@ export async function playlistApi(request: Request) {
     const id: unknown = (await response.json()).data?.[0]?.id;
     if (typeof id !== 'string' || !id) return fail('Check your Apple Music library before trying again.', 502);
     return reply({ id, count: ids.length });
-  } catch {
-    return fail('Couldn’t confirm the export. Check your Apple Music library before trying again.', 502);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    if (status === 401 || status === 403) return fail('Apple Music couldn’t authorize the export. Reconnect and try again.', 401);
+    if (status === 429) return fail('Apple Music is busy. Try again in a moment.', 429);
+    return fail(action === 'find' ? 'Couldn’t check your Apple Music playlists. Try again.'
+      : 'Couldn’t confirm the export. Check your Apple Music library before trying again.', 502);
   }
 }

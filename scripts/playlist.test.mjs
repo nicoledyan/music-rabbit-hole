@@ -64,3 +64,56 @@ test('checks storefront availability and saves matching songs in order', async t
     relationships: { tracks: { data: [{ id: '789', type: 'songs' }, { id: '123', type: 'songs' }] } },
   }]);
 });
+
+test('finds editable same-name playlists across pages', async t => {
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = new URL(input);
+    assert.equal(url.pathname, '/v1/me/library/playlists');
+    if (url.searchParams.has('offset')) return Response.json({ data: [
+      { id: 'p.second', attributes: { name: 'late night finds', canEdit: true } },
+    ] });
+    return Response.json({
+      data: [
+        { id: 'p.first', attributes: { name: 'Late night finds', canEdit: true } },
+        { id: 'p.locked', attributes: { name: 'Late night finds', canEdit: false } },
+      ],
+      next: '/v1/me/library/playlists?offset=2',
+    });
+  });
+  const result = await post('find', []);
+  assert.deepEqual(await result.json(), { destinations: [
+    { id: 'p.first', name: 'Late night finds' },
+    { id: 'p.second', name: 'late night finds' },
+  ] });
+});
+
+test('appends only new catalog tracks and never creates a playlist', async t => {
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    if (url.pathname === '/v1/me/storefront') return Response.json({ data: [{ id: 'ca' }] });
+    if (url.pathname === '/v1/catalog/ca/songs') return Response.json({ data: [{ id: '123' }, { id: '456' }, { id: '789' }] });
+    const path = '/v1/me/library/playlists/p.first';
+    if (url.pathname === path) return Response.json({ data: [
+      { id: 'p.first', attributes: { name: 'Late night finds', canEdit: true } },
+    ] });
+    assert.equal(url.pathname, path + '/tracks');
+    if (options.method === 'POST') {
+      writes.push(JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    }
+    if (url.searchParams.has('offset')) return Response.json({ data: [{ id: '456', type: 'songs' }] });
+    return Response.json({
+      data: [{ id: 'i.one', type: 'library-songs', attributes: { playParams: { catalogId: '123' } } }],
+      next: path + '/tracks?offset=1',
+    });
+  });
+  const append = ids => playlistApi(new Request(url, {
+    method: 'POST',
+    headers: { Origin: origin, 'Music-User-Token': 'test-token' },
+    body: JSON.stringify({ action: 'append', ids, name: 'Late night finds', destination: 'p.first' }),
+  }));
+  assert.deepEqual(await (await append(['123', '456'])).json(), { id: 'p.first', count: 0, skipped: 2 });
+  assert.deepEqual(await (await append(['123', '789', '789', '456'])).json(), { id: 'p.first', count: 1, skipped: 3 });
+  assert.deepEqual(writes, [{ data: [{ id: '789', type: 'songs' }] }]);
+});

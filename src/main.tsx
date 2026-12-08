@@ -1,3 +1,4 @@
+import { sharedPlaylistFromHash } from './playlistShare';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -114,11 +115,45 @@ function App() {
   const [rabbitHop, setRabbitHop] = useState(0);
   const [saved, setSaved] = useState<SavedTrack[]>(readPlaylist);
   const [playlistOpenRequest, setPlaylistOpenRequest] = useState(0);
-  const [playlistView, setPlaylistView] = useState<PlaylistView | null>(null);
+  const [playlistView, setPlaylistView] = useState<PlaylistView | null>(() => sharedPlaylistFromHash(window.location.hash));
   const [playlistPersistent, setPlaylistPersistent] = useState(true);
   const [playlistNotice, setPlaylistNotice] = useState('');
   const playlistTrigger = useRef<HTMLButtonElement>(null);
   const playlistOpener = useRef<HTMLElement | null>(null);
+  const discoveryScroll = useRef(0);
+
+  function leaveSharedLink() {
+    if (window.location.hash.startsWith('#playlist=')) {
+      const url = new URL(window.location.href);
+      url.hash = '';
+      window.history.replaceState(window.history.state, '', url);
+    }
+  }
+
+  function saveSharedCopy(tracks: SavedTrack[]) {
+    const existing = new Set(saved.map(item => item.track.id.toLowerCase()));
+    const missing = tracks.filter(item => !existing.has(item.track.id));
+    const additions = missing.slice(0, Math.max(0, playlistLimit - saved.length));
+    if (!missing.length) return 'These tracks are already in My playlist.';
+    if (!additions.length) return 'My playlist is full.';
+    const next = [...saved, ...additions];
+    const persisted = storePlaylist(next);
+    setSaved(next);
+    const count = additions.length;
+    const message = 'Added ' + count + (count === 1 ? ' track' : ' tracks') + ' to My playlist.';
+    if (!persisted) return message + ' Saved for this session only.';
+    return count < missing.length ? message + ' My playlist is now full.' : message;
+  }
+
+  function restoreDiscovery() {
+    leaveSharedLink();
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: discoveryScroll.current, behavior: 'instant' });
+      const opener = playlistOpener.current;
+      if (opener?.isConnected && opener.getClientRects().length) opener.focus({ preventScroll: true });
+      else playlistTrigger.current?.focus({ preventScroll: true });
+    });
+  }
   const updatePlaylistLinks = useCallback((id: string, links: Links) => {
     setSaved(previous => {
       const existing = previous.find(item => item.track.id === id);
@@ -134,7 +169,11 @@ function App() {
   }, [saved]);
 
   function openPlaylist(next: PlaylistView) {
-    if (!playlistView) playlistOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (next.kind !== 'shared') leaveSharedLink();
+    if (!playlistView || document.querySelector('.queue-mini')) {
+      playlistOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    if (next.kind === 'playlist' && !document.querySelector('.queue-page')) discoveryScroll.current = window.scrollY;
     setPlaylistView(next);
     setPlaylistOpenRequest(value => value + 1);
   }
@@ -152,15 +191,22 @@ function App() {
     ).catch(() => {});
   }
 
-  function moveTrack(id: string, direction: number) {
+  function moveTrack(id: string, targetId: string) {
     setSaved(previous => {
       const index = previous.findIndex(item => item.track.id === id);
-      const target = index + direction;
-      if (index < 0 || target < 0 || target >= previous.length) return previous;
+      const target = previous.findIndex(item => item.track.id === targetId);
+      if (index < 0 || target < 0 || index === target) return previous;
       const next = [...previous];
-      [next[index], next[target]] = [next[target], next[index]];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
       return next;
     });
+  }
+
+  function restoreTrack(item: SavedTrack, index: number) {
+    if (saved.length >= playlistLimit || saved.some(entry => entry.track.id === item.track.id)) return false;
+    setSaved(previous => [...previous.slice(0, index), item, ...previous.slice(index)]);
+    return true;
   }
 
   function listenActions(music: Music) {
@@ -176,6 +222,7 @@ function App() {
     </div>;
   }
 
+  const [quietVinyl, setQuietVinyl] = useState(false);
   const [drawTrail, setDrawTrail] = useState(false);
   const [trail, setTrail] = useState<Music[]>(() => trailFromHash(window.location.hash));
   const [map, setMap] = useState(() => addTrail(mapFromHash(window.location.hash), trail));
@@ -353,10 +400,19 @@ function App() {
       heading.current?.focus({ preventScroll: true });
       return;
     }
+    let branchFlight: 'forward' | 'back' | undefined;
+    let oldTitle: HTMLElement | null = null;
+    let newTitle: HTMLElement | null = null;
+    function pickTitle(id?: string) {
+      return id ? document.getElementById('pick-title-' + id) : null;
+    }
     function update() {
+      oldTitle?.removeAttribute('data-flight-title');
       flushSync(() => {
         clearSearch();
-        setDrawTrail(Boolean(event?.detail && next.length === trail.length + 1 && next.at(-2)?.id === active?.id));
+        setQuietVinyl(Boolean(branchFlight));
+        setDrawTrail(Boolean(event?.detail && !branchFlight && next.length === trail.length + 1 && next.at(-2)?.id === active?.id));
+        if (matchMedia('(max-width: 660px)').matches) setMapOpen(false);
         setTrail(next);
         setMap(previous => addTrail(previous, next));
         setBranch(branches.current.get(nextKey) ?? null);
@@ -371,21 +427,51 @@ function App() {
         setShowAlternates(alternateTrails.current.has(nextKey));
       });
       const title = heading.current;
+      newTitle = branchFlight === 'forward' ? title
+        : branchFlight === 'back' ? pickTitle(active?.id) : null;
+      newTitle?.setAttribute('data-flight-title', '');
       title?.focus({ preventScroll: true });
       if (title && matchMedia('(max-width: 660px)').matches && title.getBoundingClientRect().bottom < 0) {
         title.closest('.sleeve')?.scrollIntoView({ block: 'start' });
       }
     }
     activeTransition.current?.skipTransition();
-    if (event && event.detail > 0 && document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      const style = document.documentElement.style;
+    const enteringDiscovery = !active && next.length > 0;
+    if ((enteringDiscovery || (event?.detail ?? 0) > 0) && document.startViewTransition
+      && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const page = document.documentElement;
+      const style = page.style;
+      page.removeAttribute('data-branch-flight');
+      document.querySelectorAll('[data-flight-title]').forEach(title => title.removeAttribute('data-flight-title'));
+      page.toggleAttribute('data-entering-discovery', enteringDiscovery);
       const backwards = next.length < trail.length
         && next.every((item, index) => item.id === trail[index].id && item.kind === trail[index].kind);
+      if (next.length === trail.length + 1 && next.at(-2)?.id === active?.id) {
+        oldTitle = pickTitle(next.at(-1)?.id);
+        if (oldTitle) branchFlight = 'forward';
+      } else if (backwards && next.length === trail.length - 1 && active) {
+        const previous = branches.current.get(nextKey);
+        const candidates = alternateTrails.current.has(nextKey) ? previous?.alternates : previous?.picks;
+        if (candidates?.some(pick => pick.id === active.id) && !known.has(pickArtistKey(active))) {
+          oldTitle = heading.current;
+          if (oldTitle) branchFlight = 'back';
+        }
+      }
+      if (branchFlight) {
+        page.setAttribute('data-branch-flight', branchFlight);
+        oldTitle?.setAttribute('data-flight-title', '');
+      }
       style.setProperty('--sleeve-direction', backwards ? '-1' : '1');
       const transition = document.startViewTransition(update);
       activeTransition.current = transition;
       void transition.finished.catch(() => {}).then(() => {
-        if (activeTransition.current === transition) style.removeProperty('--sleeve-direction');
+        if (activeTransition.current === transition) {
+          style.removeProperty('--sleeve-direction');
+          page.removeAttribute('data-entering-discovery');
+          page.removeAttribute('data-branch-flight');
+          oldTitle?.removeAttribute('data-flight-title');
+          newTitle?.removeAttribute('data-flight-title');
+        }
       });
     } else {
       update();
@@ -550,32 +636,34 @@ function App() {
   return <div className="site">
     <header className="masthead">
       <a className="wordmark" href="./"><span className="mark"><Rabbit /></span>Music Rabbit Hole</a>
-      <button className="playlist-toggle" aria-haspopup="dialog" ref={playlistTrigger} onClick={() => openPlaylist({ kind: 'playlist' })}>
+      <button className="playlist-toggle" ref={playlistTrigger} onClick={() => openPlaylist({ kind: 'playlist' })}>
         {rabbitHop
           ? <span key={rabbitHop} className="playlist-rabbit" onAnimationEnd={() => setRabbitHop(0)}><Rabbit /></span>
-          : <Icon type="playlist" />} My playlist {saved.length > 0 && <span key={saved.length} className="playlist-count">{saved.length}</span>}
+          : <Icon type="playlist" />} My playlist
       </button>
     </header>
     <main>
       <span className="search-announcement" role="status">{playlistNotice}</span>
       {!playlistPersistent && <p className="playlist-storage" role="status">Browser storage is unavailable. Your playlist will last for this session.</p>}
-      {playlistView && <PlaylistDialog view={playlistView} saved={saved} openRequest={playlistOpenRequest}
+      {playlistView && <PlaylistDialog key={playlistView.kind === 'shared' ? 'shared' : 'local'}
+        view={playlistView} saved={saved} saveCopy={saveSharedCopy} openRequest={playlistOpenRequest}
         close={() => {
           setPlaylistView(null);
-          requestAnimationFrame(() => {
-            const opener = playlistOpener.current;
-            if (opener?.isConnected && opener.getClientRects().length) opener.focus();
-            else playlistTrigger.current?.focus();
-          });
+          if (playlistView.kind === 'playlist' || playlistView.kind === 'shared') restoreDiscovery();
+          else requestAnimationFrame(() => (playlistOpener.current ?? playlistTrigger.current)?.focus({ preventScroll: true }));
         }}
+        rememberDiscovery={() => { discoveryScroll.current = window.scrollY; }}
+        restoreDiscovery={restoreDiscovery}
         discover={track => {
+          leaveSharedLink();
           setPlaylistView(null);
           const alreadyActive = active?.kind === 'recording' && active.id === track.id;
           navigate(alreadyActive ? trail : [...trail, track], { detail: 1 });
         }}
-        showPlaylist={() => setPlaylistView({ kind: 'playlist' })}
+        showPlaylist={() => openPlaylist({ kind: 'playlist' })}
         loadArtist={loadArtistTracks} loadLinks={getListeningLinks}
-        save={saveTrack} updateLinks={updatePlaylistLinks} move={moveTrack}
+        save={saveTrack} updateLinks={updatePlaylistLinks} move={moveTrack} restoreTrack={restoreTrack}
+        clearPlaylist={() => setSaved([])}
         remove={id => setSaved(previous => previous.filter(item => item.track.id !== id))} />}
       <div className="search-area">
         <form className="search-form" onSubmit={submit}>
@@ -621,7 +709,7 @@ function App() {
 
       {active ? <div className="workspace">
         <section className="seed" aria-labelledby="current-title">
-          <div className={cover ? 'sleeve sleeve-art' : 'sleeve'}>
+          <div className={'sleeve' + (cover ? ' sleeve-art' : '') + (quietVinyl ? ' sleeve-quiet' : '')}>
             {cover && <img className="sleeve-photo" src={cover.url} alt="" onError={() => setArtwork(undefined)} />}
             <div className="sleeve-copy">
               <h1 ref={heading} id="current-title" tabIndex={-1}>{active.title}</h1>
@@ -644,8 +732,14 @@ function App() {
             </li>)}</ol>
           </nav>}
           <div className="share-controls">
-            {visibleMap.length > 1 && <button className="trail-share" aria-expanded={mapOpen} aria-controls="discovery-map"
-              onClick={() => setMapOpen(value => !value)}>{mapOpen ? 'Hide map' : 'View map'}</button>}
+            {visibleMap.length > 1 && <>
+              <button className="trail-share desktop-trail-toggle" aria-expanded={mapOpen} aria-controls="discovery-map"
+                onClick={() => setMapOpen(value => !value)}>{mapOpen ? 'Hide map' : 'View map'}</button>
+              <button className="mobile-trail-toggle" type="button" aria-expanded={mapOpen} aria-controls="discovery-map"
+                onClick={() => setMapOpen(value => !value)}>
+                <span>Trail · <strong>{active.title}</strong></span><Icon type="chevron" />
+              </button>
+            </>}
             <button className="trail-share" aria-expanded={shareOpen} aria-controls="trail-share-preview"
               onClick={() => setShareOpen(value => !value)}>{shareOpen ? 'Hide share preview' : 'Share this trail'}</button>
           </div>
@@ -711,16 +805,19 @@ function App() {
           {shownPicks.length > 0 && <ul className={drawTrail ? "picks picks-arriving" : "picks"} key={trailKey}>
             {shownPicks.map((pick, index) => <li key={pick.id} className="pick" style={{ animationDelay: index * 37 + 'ms' }}>
               <div className="pick-copy">
-                <h3>{pick.title}</h3>
+                <h3 id={'pick-title-' + pick.id}>{pick.title}</h3>
                 {pick.kind === 'recording' && pick.subtitle && <p className="pick-subtitle">{pick.subtitle}</p>}
                 <p className="pick-reason">{pick.deepCut && <span className="deep-label" title="Artist has fewer than 3,000 listeners in the data we use">Deep cut</span>}{pick.reason}</p>
-                <button className="known-button" aria-label={'Already know ' + (pick.kind === 'recording' ? pick.subtitle ?? pick.title : pick.title)}
-                  onClick={() => hidePick(pick)}>Already know</button>
+
               </div>
               <div className="pick-actions">
                 {listenActions(pick)}
                 <button className="deeper" aria-label={'Go deeper from ' + pick.title}
                   onClick={event => navigate([...trail, pick], event)}>{pick.kind === 'recording' ? 'More like this track' : 'Go deeper'} <Icon type="arrow" /></button>
+                <details className="pick-menu">
+                  <summary aria-label={'More actions for ' + pick.title}><Icon type="more" /></summary>
+                  <button className="known-button" type="button" onClick={() => hidePick(pick)}>Already know</button>
+                </details>
               </div>
             </li>)}
           </ul>}

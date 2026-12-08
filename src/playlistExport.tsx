@@ -1,3 +1,4 @@
+import { PlatformIcon } from './platformIcon';
 import { useRef, useState } from 'react';
 import type { SavedTrack } from './playlist';
 import { Icon } from './icon';
@@ -22,7 +23,8 @@ type Player = { authorize(): Promise<string> };
 type MusicKit = {
   configure(settings: { developerToken: string; app: { name: string; build: string } }): Promise<Player>;
 };
-type ExportResult = { available?: string[]; count?: number };
+type Destination = { id: string; name: string; dateAdded?: string };
+type ExportResult = { available?: string[]; count?: number; skipped?: number; destinations?: Destination[] };
 
 async function appleRequest<T>(query = '', options?: RequestInit): Promise<T> {
   const response = await fetch('/api/playlist' + query, options);
@@ -74,7 +76,9 @@ export function PlaylistExport({ saved, resolveLinks }: {
   const [apple, setApple] = useState<Player>();
   const [matches, setMatches] = useState<string[]>([]);
   const [checked, setChecked] = useState(false);
+  const [destinations, setDestinations] = useState<Destination[]>([]);
   const [savedCount, setSavedCount] = useState<number>();
+  const [appended, setAppended] = useState<{ name: string; skipped: number }>();
   const done = savedCount !== undefined;
   const [spotifyLink, setSpotifyLink] = useState('');
   const [fallback, setFallback] = useState(false);
@@ -131,6 +135,7 @@ export function PlaylistExport({ saved, resolveLinks }: {
       if (error instanceof Error && error.name === 'AppleMusicAuthorizationError') {
         userToken.current = '';
         setChecked(false);
+        setDestinations([]);
       }
       setStatus(error instanceof Error ? error.message : 'Apple Music is unavailable. Try again.');
     } finally {
@@ -139,11 +144,11 @@ export function PlaylistExport({ saved, resolveLinks }: {
     }
   }
 
-  function send(action: 'check' | 'save', ids: string[]) {
+  function send(action: 'check' | 'save' | 'find' | 'append', ids: string[], destination?: string) {
     return appleRequest<ExportResult>('', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Music-User-Token': userToken.current },
-      body: JSON.stringify({ action, ids, name: name.trim() }),
+      body: JSON.stringify({ action, ids, name: name.trim(), destination }),
     });
   }
 
@@ -169,16 +174,29 @@ export function PlaylistExport({ saved, resolveLinks }: {
     setChecked(true);
   }
 
-  return <section className="playlist-export" aria-label="Export playlist">
+  async function saveApple(destination?: Destination) {
+    const result = await send(destination ? 'append' : 'save', matches, destination?.id);
+    if (result.available) {
+      setMatches(result.available);
+      setStatus('Availability changed. Review the track count and try again.');
+      return;
+    }
+    if (typeof result.count !== 'number') throw new Error('Check your Apple Music library before trying again.');
+    if (destination) setAppended({ name: destination.name, skipped: result.skipped ?? 0 });
+    setSavedCount(result.count);
+    userToken.current = '';
+  }
+
+  return <section className="playlist-export" aria-label="Music app destination">
     <div className="playlist-export-actions">
       <button type="button" disabled={busy} aria-expanded={mode === 'apple'} onClick={() => {
         setMode('apple');
         if (!apple) void run(async () => setApple(await prepareApple()));
-      }}>Apple Music</button>
+      }}><PlatformIcon service="Apple Music" decorative /> Apple Music</button>
       <button type="button" disabled={busy} aria-expanded={mode === 'spotify'} onClick={() => {
         setMode('spotify');
         setStatus('');
-      }}>Spotify</button>
+      }}><PlatformIcon service="Spotify" decorative /> Spotify</button>
     </div>
     {mode === 'apple' && <>
       {!checked && apple && <button type="button" disabled={busy} onClick={() => void run(connect)}>Connect Apple Music</button>}
@@ -187,21 +205,33 @@ export function PlaylistExport({ saved, resolveLinks }: {
         event.preventDefault();
         if (done || !name.trim()) return;
         void run(async () => {
-          const result = await send('save', matches);
-          if (result.available) {
-            setMatches(result.available);
-            setStatus('Availability changed. Review the track count and try again.');
-          } else {
-            if (typeof result.count !== 'number') throw new Error('Check your Apple Music library before trying again.');
-            setSavedCount(result.count);
-            userToken.current = '';
-          }
+          const result = await send('find', []);
+          if (result.destinations?.length) setDestinations(result.destinations);
+          else await saveApple();
         });
       }}>
-        <label>Playlist name <input value={name} onChange={event => setName(event.target.value)} maxLength={100} required disabled={busy} /></label>
-        <button type="submit" disabled={busy || !name.trim()}>Save to Apple Music</button>
+        <label>Playlist name <input value={name} onChange={event => { setName(event.target.value); setDestinations([]); }} maxLength={100} required disabled={busy} /></label>
+        {!destinations.length
+          ? <button type="submit" disabled={busy || !name.trim()}>Save to Apple Music</button>
+          : <div className="apple-destinations">
+            <p>{destinations.length === 1 ? 'You already have a playlist with this name.' : 'Choose which playlist to add to.'}</p>
+            {destinations.map((destination, index) => <button key={destination.id} type="button" disabled={busy}
+              onClick={() => void run(() => saveApple(destination))}>
+              Add to {destination.name}{destinations.length > 1 && ' · ' + (
+                destination.dateAdded && Number.isFinite(Date.parse(destination.dateAdded))
+                  ? new Date(destination.dateAdded).toLocaleDateString() + ' (#' + (index + 1) + ')'
+                  : 'Playlist ' + (index + 1)
+              )}
+            </button>)}
+            <button type="button" disabled={busy} onClick={() => void run(() => saveApple())}>Create a new playlist</button>
+          </div>}
       </form>}
-      {done && <p role="status">Saved {savedCount} {savedCount === 1 ? 'track' : 'tracks'} to Apple Music.</p>}
+      {done && <p role="status">
+        {appended ? savedCount === 0 ? 'These tracks are already in ' + appended.name + '.'
+          : 'Added ' + savedCount + (savedCount === 1 ? ' track to ' : ' tracks to ') + appended.name + '.'
+            + (appended.skipped ? ' Skipped ' + appended.skipped + ' already in the playlist.' : '')
+          : 'Saved ' + savedCount + (savedCount === 1 ? ' track' : ' tracks') + ' to Apple Music.'}
+      </p>}
       {busy && <p role="status">{checked ? 'Saving playlist…' : apple ? 'Checking Apple Music…' : 'Loading Apple Music…'}</p>}
     </>}
     {mode === 'spotify' && <>
