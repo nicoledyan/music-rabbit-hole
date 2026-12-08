@@ -1,3 +1,4 @@
+import { Analytics, type BeforeSendEvent } from '@vercel/analytics/react';
 import { sharedPlaylistFromHash } from './playlistShare';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -869,4 +870,14 @@ function App() {
   </div>;
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+function sanitizeAnalyticsUrl(event: BeforeSendEvent): BeforeSendEvent {
+  const url = new URL(event.url, window.location.origin);
+  url.search = '';
+  url.hash = '';
+  return { ...event, url: url.href };
+}
+
+createRoot(document.getElementById('root')!).render(<>
+  <App />
+  {import.meta.env.PROD && <Analytics beforeSend={sanitizeAnalyticsUrl} />}
+</>);
