@@ -1,26 +1,15 @@
-import { sign } from 'node:crypto';
+import { appleMusicCredentials, appleMusicToken as developerToken } from './appleMusic.ts';
 
 export const playlistBodyLimit = 64 * 1024;
 const appleBodyLimit = 4096;
 const noStore = { 'Cache-Control': 'no-store' };
 
 function appleSettings() {
-  const team = process.env.APPLE_TEAM_ID?.trim();
-  const kid = process.env.APPLE_KEY_ID?.trim();
-  const key = process.env.APPLE_PRIVATE_KEY?.replaceAll('\\n', '\n').trim();
+  const credentials = appleMusicCredentials();
   const origins = ['https://music-rabbit-hole.vercel.app',
     ...(!process.env.VERCEL ? ['http://127.0.0.1:4179'] : []),
     ...(process.env.APPLE_MUSIC_ORIGINS?.split(',').map(origin => origin.trim()) ?? [])];
-  return team && kid && key && origins.length ? { team, kid, key, origins } : null;
-}
-
-function developerToken(config: NonNullable<ReturnType<typeof appleSettings>>, origin?: string) {
-  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
-  const iat = Math.floor(Date.now() / 1000);
-  const body = encode({ alg: 'ES256', kid: config.kid }) + '.' +
-    encode({ iss: config.team, iat, exp: iat + 300, ...(origin ? { origin: [origin] } : {}) });
-  const signature = sign('sha256', Buffer.from(body), { key: config.key, dsaEncoding: 'ieee-p1363' });
-  return body + '.' + signature.toString('base64url');
+  return credentials ? { ...credentials, origins } : null;
 }
 
 async function spotifyImport(request: Request) {

@@ -13,6 +13,9 @@ export type Service = 'Spotify' | 'Apple Music' | 'YouTube' | 'SoundCloud';
 export type Links = Partial<Record<Service, string>>;
 
 const trailId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const appleId = /^apple:([1-9]\d{0,19})$/;
+export const appleCatalogId = (id: string) => appleId.exec(id)?.[1];
+export const isMusicId = (id: string) => trailId.test(id) || appleId.test(id);
 export const shareTrailLimit = 24;
 
 export function trailFromHash(hash: string): Music[] {
@@ -25,10 +28,10 @@ export function trailFromHash(hash: string): Music[] {
     for (const row of rows) {
       if (!Array.isArray(row)) return [];
       const [kind, id, title, subtitle, artistId] = row;
-      if ((kind !== 'artist' && kind !== 'recording') || typeof id !== 'string' || !trailId.test(id)
+      if ((kind !== 'artist' && kind !== 'recording') || typeof id !== 'string' || !isMusicId(id)
         || typeof title !== 'string' || !title.trim() || title.length > 200
         || (subtitle !== undefined && subtitle !== null && (typeof subtitle !== 'string' || subtitle.length > 200))
-        || (artistId !== undefined && artistId !== null && (typeof artistId !== 'string' || !trailId.test(artistId)))) return [];
+        || (artistId !== undefined && artistId !== null && (typeof artistId !== 'string' || !isMusicId(artistId)))) return [];
       trail.push({ kind, id, title, subtitle: subtitle ?? undefined, artistId: artistId ?? undefined });
     }
     return trail;

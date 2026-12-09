@@ -1,5 +1,7 @@
 import { trackLink } from '../src/trackLinks.js';
+import { appleCatalogId, isMusicId } from '../src/music.js';
 import type { ArtistArtwork, Branch, Kind, Links, Music, Pick, Refinement, Service } from '../src/music';
+import { appleMusicCredentials, appleMusicToken } from './appleMusic.js';
 
 const musicBrainz = 'https://musicbrainz.org/ws/2/';
 const labs = 'https://labs.api.listenbrainz.org/';
@@ -18,7 +20,23 @@ let catalogTimer: ReturnType<typeof setTimeout> | undefined;
 const catalogQueue: (() => void)[] = [];
 const listenQueue: (() => void)[] = [];
 
-class BusyError extends Error {}
+type FailureDetails = {
+  source: string;
+  provider?: string;
+  upstreamStatus?: number;
+};
+
+class MusicLookupError extends Error {
+  constructor(readonly details: FailureDetails, options?: ErrorOptions) {
+    super(details.source, options);
+  }
+}
+
+class BusyError extends MusicLookupError {}
+
+function failureDetails(error: unknown): FailureDetails {
+  return error instanceof MusicLookupError ? error.details : { source: 'unexpected' };
+}
 
 function scheduleCatalogCall() {
   if (catalogTimer || (!catalogQueue.length && !listenQueue.length)) return;
@@ -34,7 +52,9 @@ function scheduleCatalogCall() {
 function waitForCatalog(priority: boolean) {
   // Keep room for clicks even when typeahead and recommendation requests fill the queue.
   const queue = priority ? listenQueue : catalogQueue;
-  if (queue.length >= 2) throw new BusyError();
+  if (queue.length >= 2) {
+    throw new BusyError({ source: priority ? 'listen_queue_full' : 'catalog_queue_full', provider: 'musicbrainz.org' });
+  }
   return new Promise<void>(resolve => {
     queue.push(resolve);
     scheduleCatalogCall();
@@ -78,10 +98,16 @@ async function json<T>(base: string, path: string, params: Record<string, string
       body: requestBody,
       redirect: 'error',
       signal: AbortSignal.timeout(6_000),
+    }).catch((cause: unknown) => {
+      const source = cause instanceof Error && cause.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_fetch';
+      throw new MusicLookupError({ source, provider: url.hostname }, { cause });
     });
-    if (response.status === 429 || response.status === 503) throw new BusyError();
-    if (!response.ok) throw new Error('Provider request failed');
-    return await response.json() as T;
+    const failure = { source: 'upstream_http', provider: url.hostname, upstreamStatus: response.status };
+    if (response.status === 429 || response.status === 503) throw new BusyError(failure);
+    if (!response.ok) throw new MusicLookupError(failure);
+    return await response.json().catch((cause: unknown) => {
+      throw new MusicLookupError({ source: 'upstream_invalid_json', provider: url.hostname }, { cause });
+    }) as T;
   }, reusableMetadata ? () => 30 * 60_000 : undefined);
 }
 
@@ -222,6 +248,11 @@ async function artistAudience(ids: string[]): Promise<Map<string, number | null>
   const results = await Promise.allSettled(chunks([...new Set(ids)]).map(batch =>
     json<Audience[]>(popularity, 'artist', {}, { artist_mbids: batch }),
   ));
+  const failures = results.flatMap(result => result.status === 'rejected' ? [failureDetails(result.reason)] : []);
+  if (failures.length) console.warn(JSON.stringify({
+    event: 'music.audience_lookup_incomplete', failedBatches: failures.length, totalBatches: results.length,
+    ...failures[0],
+  }));
   return new Map(results.flatMap(result => result.status === 'fulfilled'
     ? result.value.map(row => [row.artist_mbid, row.total_user_count] as const) : []));
 }
@@ -298,7 +329,7 @@ function genreFit(seed: Tag[], candidate: Tag[]) {
   return { overlap, primaryMatch: primaryMatch?.name };
 }
 
-async function genreDiscovery(seed: Tag[], excluded: Set<string>, vacancies: number, focusOnly = false): Promise<Pick[]> {
+async function genreDiscovery(seed: Tag[], excluded: Set<string>, vacancies: number, focusOnly = false, allowAnyAudience = false): Promise<Pick[]> {
   const tags = seed.filter(tag => /^[\p{L}\p{N} -]{3,50}$/u.test(tag.name));
   const main = tags[0];
   if (!main) return [];
@@ -319,11 +350,12 @@ async function genreDiscovery(seed: Tag[], excluded: Set<string>, vacancies: num
   const seen = new Set<string>();
   const picks: Pick[] = [];
   for (const { artist, genre } of matches) {
-    const listeners = counts.get(artist.id);
-    if (seen.has(artist.id) || listeners === null || listeners === undefined || listeners < 10 || listeners >= deepCutListenerLimit) continue;
+    const listeners = counts.get(artist.id) ?? null;
+    const deepCut = listeners !== null && listeners >= 10 && listeners < deepCutListenerLimit;
+    if (seen.has(artist.id) || (!allowAnyAudience && !deepCut)) continue;
     seen.add(artist.id);
     picks.push({ id: artist.id, kind: 'artist', title: artist.name, subtitle: artist.disambiguation, listeners,
-      reason: 'Genre discovery: ' + genre.name, deepCut: true });
+      reason: 'Explore more ' + genre.name, deepCut });
     if (picks.length >= vacancies) break;
   }
   return picks;
@@ -339,7 +371,7 @@ type CatalogRelease = {
 
 async function labelDiscovery(
   kind: Kind, id: string, seedArtist: string | undefined, seedTags: Tag[],
-  excluded: Set<string>, directFit: Map<string, number>,
+  excluded: Set<string>, directFit: Map<string, number>, allowAnyAudience = false,
 ): Promise<Pick | undefined> {
   const seedReleases = await json<{ releases: CatalogRelease[] }>(musicBrainz, 'release', {
     [kind]: id, status: 'official', inc: 'labels+artist-credits', limit: '16', fmt: 'json',
@@ -367,7 +399,8 @@ async function labelDiscovery(
   if (!label) return;
   const labelReleases = await json<{ releases: CatalogRelease[] }>(musicBrainz, 'release', {
     label: label.id, status: 'official', inc: 'artist-credits', limit: '50', fmt: 'json',
-  }).catch(async () => {
+  }).catch(async (error: unknown) => {
+    console.warn(JSON.stringify({ event: 'music.label_lookup_retry', ...failureDetails(error) }));
     const name = label.name.replace(/["\\]/g, ' ');
     const result = await json<{ releases: CatalogRelease[] }>(musicBrainz, 'release', {
       query: `label:"${name}" AND status:official`, fmt: 'json', limit: '35',
@@ -389,7 +422,7 @@ async function labelDiscovery(
   const counts = await artistAudience([...byArtist.keys()]);
   const smaller = [...byArtist.values()].filter(({ artist }) => {
     const listeners = counts.get(artist.id);
-    return listeners !== null && listeners !== undefined && listeners >= 10 && listeners < deepCutListenerLimit;
+    return allowAnyAudience || (listeners !== null && listeners !== undefined && listeners >= 10 && listeners < deepCutListenerLimit);
   }).sort((first, second) =>
     (directFit.get(second.artist.id) ?? 0) - (directFit.get(first.artist.id) ?? 0)
     || (second.release.date ?? '').localeCompare(first.release.date ?? ''),
@@ -405,12 +438,13 @@ async function labelDiscovery(
   }).filter(row => row.primaryMatch || row.affinity >= 0.30)
     .sort((first, second) => second.score - first.score)[0];
   if (!best) return;
+  const listeners = counts.get(best.artist.id) ?? null;
   return {
     id: best.artist.id, kind: 'artist', title: best.artist.name,
     subtitle: 'Start with ' + best.release.title,
-    listeners: counts.get(best.artist.id) ?? null,
-    reason: 'Same label: ' + label.name + (best.primaryMatch ? ' · ' + best.primaryMatch : ' · similar listening patterns'),
-    deepCut: true,
+    listeners,
+    reason: 'Same label · ' + label.name + (best.primaryMatch ? ' · ' + best.primaryMatch : ' · Shared listeners'),
+    deepCut: listeners !== null && listeners >= 10 && listeners < deepCutListenerLimit,
   };
 }
 
@@ -471,7 +505,7 @@ async function branch(kind: Kind, id: string, omit: string[]): Promise<Branch> {
         return (' ' + description + ' ').includes(' ' + tag.name.replace(/[^a-z0-9]+/g, ' ') + ' ');
       }).map(tag => ({ ...tag, count: 1 }));
       const { overlap, primaryMatch } = genreFit(seedTags, candidateTags);
-      const reason = primaryMatch ? 'Shared genre: ' + primaryMatch : 'Listeners also play this';
+      const reason = primaryMatch ? 'Shared genre: ' + primaryMatch : 'Played by the same listeners';
       return [{ ...music, ...(kind === 'recording' && artistId ? { artistId } : {}), listeners, reason,
         affinity, original, recent, fit: affinity + overlap * 0.35, primaryMatch, deepCut: false }];
     }).sort((first, second) => second.fit - first.fit);
@@ -527,6 +561,18 @@ async function branch(kind: Kind, id: string, omit: string[]): Promise<Branch> {
   }
 
   const firstPage = [...unique.values()].slice(0, 5);
+  if (!firstPage.length && kind === 'artist') {
+    const excluded = new Set([id, ...omit]);
+    const catalogTags = definingTags(seedProfile?.tags, 12);
+    const genrePicks = await genreDiscovery(catalogTags, excluded, 5, false, true).catch(error =>
+      error instanceof BusyError ? genreDiscovery(catalogTags, excluded, 5, true, true).catch(() => []) : [],
+    );
+    if (genrePicks.length) return { picks: genrePicks.map(publicPick) };
+
+    const labelPick = await labelDiscovery(kind, id, seedArtist, seedTags, excluded, new Map(), true)
+      .catch(() => undefined);
+    if (labelPick) return { picks: [publicPick(labelPick)] };
+  }
   if (!firstPage.length) return { picks: [], note: 'No related music turned up for this branch.' };
   const visible = new Set(firstPage.map(pick => artistKey(pick) ?? pick.id));
   const extraDeep = reserve.filter(row => !visible.has(artistKey(row) ?? row.id)).slice(0, 8);
@@ -558,7 +604,9 @@ async function refineDeepCuts(kind: Kind, id: string, title: string, artist: str
   return remember('refine:' + JSON.stringify([kind, id, title, artist, candidates.map(pick => pick.id)]), async () => {
     const now = Date.now();
     while (refinementTimes.length && refinementTimes[0] <= now - 3_600_000) refinementTimes.shift();
-    if (now < nextRefinement || refinementTimes.length >= 60) throw new BusyError();
+    if (now < nextRefinement || refinementTimes.length >= 60) {
+      throw new BusyError({ source: 'refinement_rate_limit' });
+    }
     nextRefinement = now + 1_500;
     refinementTimes.push(now);
 
@@ -593,8 +641,9 @@ async function refineDeepCuts(kind: Kind, id: string, title: string, artist: str
         },
       }),
     });
-    if (response.status === 429) throw new BusyError();
-    if (!response.ok) throw new Error('Groq request failed');
+    const failure = { source: 'upstream_http', provider: 'api.groq.com', upstreamStatus: response.status };
+    if (response.status === 429) throw new BusyError(failure);
+    if (!response.ok) throw new MusicLookupError(failure);
     const result = await response.json();
     const choice = result.choices?.[0];
     if (choice?.finish_reason !== 'stop' || typeof choice.message?.content !== 'string') throw new Error('Groq output unavailable');
@@ -793,6 +842,190 @@ async function listeningLinks(kind: Kind, id: string, params: URLSearchParams): 
   return catalog.value;
 }
 
+const appleHost = 'api.music.apple.com';
+const artistNameKey = (name: string) => name.normalize('NFKC').trim().toLowerCase();
+type AppleArtist = { id: string; attributes?: { name?: string; url?: string } };
+type AppleSong = {
+  id: string;
+  attributes?: { name?: string; artistName?: string; url?: string; isrc?: string; playParams?: { id?: string } };
+  relationships?: { artists?: { data?: AppleArtist[] } };
+};
+
+async function appleCatalog<T>(path: string, token: string, params: Record<string, string> = {}): Promise<T> {
+  const url = new URL('https://' + appleHost + '/v1/catalog/us/' + path);
+  url.search = new URLSearchParams(params).toString();
+  return remember(url.href, async () => {
+    const response = await fetch(url, {
+      headers: { Authorization: 'Bearer ' + token },
+      signal: AbortSignal.timeout(3_000),
+      redirect: 'error',
+    }).catch((cause: unknown) => {
+      const source = cause instanceof Error && cause.name === 'TimeoutError' ? 'upstream_timeout' : 'upstream_fetch';
+      throw new MusicLookupError({ source, provider: appleHost }, { cause });
+    });
+    const details = { source: 'upstream_http', provider: appleHost, upstreamStatus: response.status };
+    if (response.status === 429 || response.status === 503) throw new BusyError(details);
+    if (!response.ok) throw new MusicLookupError(details);
+    return await response.json() as T;
+  });
+}
+
+function appleArtistId(url: string | undefined) {
+  return url?.match(/^https:\/\/music\.apple\.com\/[a-z]{2}\/artist\/(?:[^/?#]+\/)?([1-9]\d{0,19})(?:[/?#]|$)/i)?.[1];
+}
+
+async function appleSeedArtist(kind: Kind, id: string, hint: string, token: string) {
+  const appleId = appleCatalogId(id);
+  if (appleId) {
+    if (kind === 'artist') return { id: appleId, name: hint };
+    const result = await appleCatalog<{ data: AppleSong[] }>('songs/' + appleId, token, { include: 'artists' });
+    const artist = result.data[0]?.relationships?.artists?.data?.[0];
+    return artist && { id: artist.id, name: artist.attributes?.name ?? '' };
+  }
+
+  let artistId = id;
+  if (kind === 'recording') {
+    const credits = await recordingCredits([id]);
+    artistId = credits.get(id) ?? '';
+  }
+  const artist = artistId ? await artistDetails(artistId).catch(() => undefined) : undefined;
+  const linked = appleArtistId(directLinks('artist', artist?.relations)['Apple Music']);
+  const name = artist?.name ?? hint;
+  if (linked) return { id: linked, name };
+  if (!name) return;
+  const result = await appleCatalog<{ results: { artists?: { data: AppleArtist[] } } }>('search', token, {
+    term: name, types: 'artists', limit: '10',
+  });
+  const exact = result.results.artists?.data.filter(row => artistNameKey(row.attributes?.name ?? '') === artistNameKey(name));
+  if (exact?.length === 1 && appleCatalogId('apple:' + exact[0].id)) return { id: exact[0].id, name };
+}
+
+async function appleArtistSongs(id: string, token: string) {
+  const result = await appleCatalog<{ data: AppleSong[] }>('artists/' + id + '/view/top-songs', token);
+  return result.data.filter(song => appleCatalogId('apple:' + song.id) && song.attributes?.name
+    && song.attributes.playParams?.id && trackLink('Apple Music', song.attributes.url));
+}
+
+async function searchWithFallback(query: string, kind: Kind): Promise<Music[]> {
+  try {
+    return await search(query, kind, false);
+  } catch (primaryError) {
+    const config = appleMusicCredentials();
+    if (!config) throw primaryError;
+    try {
+      const result = await appleCatalog<{ results: { artists?: { data: AppleArtist[] }; songs?: { data: AppleSong[] } } }>(
+        'search', appleMusicToken(config), { term: query, types: kind === 'artist' ? 'artists' : 'songs', limit: '8' },
+      );
+      const rows = kind === 'artist' ? result.results.artists?.data : result.results.songs?.data;
+      const matches = (rows ?? []).flatMap((row): Music[] => {
+        const id = 'apple:' + row.id;
+        const title = row.attributes?.name;
+        if (!appleCatalogId(id) || !title) return [];
+        const attrs = row.attributes;
+        const subtitle = attrs && 'artistName' in attrs && typeof attrs.artistName === 'string' ? attrs.artistName : undefined;
+        return [{ id, kind, title, subtitle }];
+      });
+      if (matches.length) {
+        console.info(JSON.stringify({ event: 'music.search_recovered', action: 'search', kind, ...failureDetails(primaryError) }));
+        return matches;
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({ event: 'music.apple_search_failed', action: 'search', kind, ...failureDetails(error) }));
+    }
+    throw primaryError;
+  }
+}
+
+async function matchAppleArtist(id: string, name: string, config: NonNullable<ReturnType<typeof appleMusicCredentials>>) {
+  const tracks = await appleArtistSongs(id, appleMusicToken(config));
+  const artistName = artistNameKey(name);
+  const codes = [...new Set(tracks.flatMap(song => {
+    const attrs = song.attributes;
+    return attrs?.isrc && /^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(attrs.isrc)
+      && artistNameKey(attrs.artistName ?? '') === artistName ? [attrs.isrc] : [];
+  }))].slice(0, 2);
+  for (const code of codes) {
+    const result = await json<{ recordings: CatalogSong[] }>(
+      musicBrainz, 'isrc/' + code, { inc: 'artist-credits', fmt: 'json' },
+    ).catch((error: unknown) => {
+      if (failureDetails(error).upstreamStatus !== 404) throw error;
+      return { recordings: [] };
+    });
+    const matches = new Set(result.recordings.flatMap(recording => (recording['artist-credit'] ?? [])
+      .map(({ artist }) => artist)
+      .filter(artist => idPattern.test(artist.id) && artistNameKey(artist.name) === artistName)
+      .map(artist => artist.id)));
+    if (matches.size === 1) return [...matches][0];
+  }
+}
+
+async function appleRecommendations(kind: Kind, id: string, hint: string, omit: string[], omitArtists: string[], primary: Branch, token: string) {
+  const seed = await appleSeedArtist(kind, id, hint, token);
+  if (!seed || !appleCatalogId('apple:' + seed.id)) return [];
+  const result = await appleCatalog<{ data: AppleArtist[] }>('artists/' + seed.id + '/view/similar-artists', token, {
+    with: 'attributes', limit: '10',
+  });
+  const included = [...primary.picks, ...(primary.alternates ?? [])];
+  const seenIds = new Set(['apple:' + seed.id, ...omit, ...included.map(pick => pick.id)]);
+  const seenNames = new Set([artistNameKey(seed.name), ...omitArtists,
+    ...included.map(pick => artistNameKey(pick.kind === 'artist' ? pick.title : (pick.subtitle?.split(' · ')[0] ?? '')))]);
+  const candidates = result.data.flatMap((artist): Pick[] => {
+    const id = 'apple:' + artist.id;
+    const name = artist.attributes?.name?.trim();
+    if (!appleCatalogId(id) || !name || seenIds.has(id) || seenNames.has(artistNameKey(name))) return [];
+    seenIds.add(id);
+    seenNames.add(artistNameKey(name));
+    return [{ id, kind: 'artist', title: name, reason: 'Similar artist on Apple Music', listeners: null, deepCut: false }];
+  });
+  const picks: Pick[] = [];
+  for (let index = 0; index < candidates.length && primary.picks.length + picks.length < 3; index += 3) {
+    const batch = candidates.slice(index, index + 3);
+    const tracks = await Promise.allSettled(batch.map(pick => appleArtistSongs(appleCatalogId(pick.id)!, token)));
+    for (const [offset, result] of tracks.entries()) {
+      if (result.status === 'fulfilled') {
+        const trackName = result.value[0]?.attributes?.name;
+        if (trackName) picks.push({ ...batch[offset], reason: 'Similar on Apple Music · Try “' + trackName + '”' });
+      } else {
+        console.warn(JSON.stringify({ event: 'music.apple_track_check_failed', ...failureDetails(result.reason) }));
+      }
+    }
+  }
+  return picks.slice(0, 3 - primary.picks.length);
+}
+
+async function discover(kind: Kind, id: string, hint: string, omit: string[], omitArtists: string[]): Promise<Branch> {
+  const appleId = appleCatalogId(id);
+  const config = appleMusicCredentials();
+  let primaryId = appleId ? undefined : id;
+  if (appleId && kind === 'artist' && hint && config) {
+    primaryId = await matchAppleArtist(appleId, hint, config).catch(error => {
+      console.warn(JSON.stringify({ event: 'music.apple_artist_match_failed', ...failureDetails(error) }));
+      return undefined;
+    });
+  }
+  const original = !primaryId
+    ? { value: { picks: [] } as Branch }
+    : await branch(kind, primaryId, omit).then(value => ({ value }), error => ({ error }));
+  const primary = 'value' in original ? original.value : { picks: [] };
+  if (primary.picks.length >= 3) return primary;
+  if (config) {
+    try {
+      const extras = await appleRecommendations(kind, id, hint, omit, omitArtists, primary, appleMusicToken(config));
+      if (extras.length) {
+        if ('error' in original) console.warn(JSON.stringify({
+          event: 'music.primary_branch_recovered', action: 'branch', kind, ...failureDetails(original.error),
+        }));
+        return { ...primary, picks: [...primary.picks, ...extras], note: undefined };
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({ event: 'music.apple_fallback_failed', action: 'branch', kind, ...failureDetails(error) }));
+      if (appleId && !primary.picks.length) throw error;
+    }
+  }
+  if ('error' in original) throw original.error;
+  return appleId && !primary.picks.length ? { picks: [], note: 'No related music turned up for this branch.' } : primary;
+}
+
 // The chart API exposes the first thousand artists.
 const randomPageSize = 50;
 const randomPageCount = 20;
@@ -836,10 +1069,11 @@ async function randomArtist(omit: string[]): Promise<Music> {
   if (live) return live;
   const fallback = await scan(nextPages());
   if (fallback) return fallback;
-  throw new BusyError('Random artists are temporarily unavailable');
+  throw new BusyError({ source: 'random_candidates_unavailable' });
 }
 
 export async function musicApi(request: Request): Promise<Response> {
+  const startedAt = performance.now();
   const params = new URL(request.url).searchParams;
   const kind = params.get('kind');
   const action = params.get('action');
@@ -849,7 +1083,11 @@ export async function musicApi(request: Request): Promise<Response> {
     return Response.json({ error: 'Use ' + allowedMethod + '.' }, { status: 405, headers: { Allow: allowedMethod } });
   }
   const id = params.get('id');
-  const omit = (params.get('omit') ?? '').slice(0, 444).split(',').slice(0, 12).filter(value => idPattern.test(value));
+  const validId = id !== null && isMusicId(id);
+  const appleId = validId ? appleCatalogId(id) : undefined;
+  const omit = [...new Set((params.get('omit') ?? '').slice(0, 444).split(',').slice(0, 12).filter(isMusicId))].sort();
+  const omitArtists = [...new Set((params.get('omitArtists') ?? '').slice(0, 2412).split('\n').slice(0, 12)
+    .map(artistNameKey).filter(Boolean))].sort();
   if (kind !== 'artist' && kind !== 'recording') {
     return Response.json({ error: 'Choose an artist or song.' }, { status: 400 });
   }
@@ -864,31 +1102,57 @@ export async function musicApi(request: Request): Promise<Response> {
       if (query.length < 2 || query.length > 100) {
         return Response.json({ error: 'Enter 2 to 100 characters to search.' }, { status: 400 });
       }
-      result = await search(query, kind, params.get('prefix') === '1');
-    } else if (id && idPattern.test(id) && (action === 'branch' || refining)) {
+      const prefix = params.get('prefix') === '1';
+      result = !prefix && params.get('fallback') === '1'
+        ? await searchWithFallback(query, kind)
+        : await search(query, kind, prefix);
+    } else if (validId && (action === 'branch' || refining)) {
       if (refining && !process.env.GROQ_API_KEY) {
+        console.warn(JSON.stringify({
+          event: 'music.request_failed', action, kind, status: 503, source: 'refinement_unconfigured',
+          durationMs: Math.round(performance.now() - startedAt),
+        }));
         return Response.json({ error: 'Deep-cut refinement is unavailable.' }, { status: 503 });
       }
-      const discovery = await remember('branch:' + JSON.stringify([kind, id, [...new Set(omit)].sort()]), () => branch(kind, id, omit),
+      const title = params.get('title')?.trim().slice(0, 200);
+      const artist = params.get('artist')?.trim().slice(0, 200) ?? '';
+      if (refining && !title) return Response.json({ error: 'Choose an artist or song to refine.' }, { status: 400 });
+      const hint = kind === 'artist' ? title ?? '' : artist.split(' · ')[0];
+      const discovery = await remember('branch:' + JSON.stringify([kind, id, omit, hint, omitArtists]),
+        () => discover(kind, id, hint, omit, omitArtists),
         value => {
           const deepCuts = value.picks.filter(pick => pick.deepCut).length;
           return deepCuts >= 3 ? 30 * 60_000 : deepCuts > 0 ? 5 * 60_000 : 10_000;
         });
       if (refining) {
-        const title = params.get('title')?.trim().slice(0, 200);
-        const artist = params.get('artist')?.trim().slice(0, 200) ?? '';
-        if (!title) return Response.json({ error: 'Choose an artist or song to refine.' }, { status: 400 });
-        return Response.json(await refineDeepCuts(kind, id, title, artist, discovery), {
+        return Response.json(await refineDeepCuts(kind, id, title!, artist, discovery), {
           headers: { 'Cache-Control': 'no-store' },
         });
       }
       result = { ...discovery, canRefine: Boolean(process.env.GROQ_API_KEY) && verifiedDeepCuts(discovery).length >= 3 };
-    } else if (id && idPattern.test(id) && kind === 'artist' && action === 'artwork') {
-      result = await artistArtwork(id);
-    } else if (id && idPattern.test(id) && kind === 'artist' && action === 'tracks') {
-      result = await artistTracks(id);
-    } else if (id && idPattern.test(id) && action === 'links') {
-      const direct = await listeningLinks(kind, id, params);
+    } else if (validId && kind === 'artist' && action === 'artwork') {
+      result = appleId ? null : await artistArtwork(id);
+    } else if (validId && kind === 'artist' && action === 'tracks') {
+      const config = appleId ? appleMusicCredentials() : null;
+      if (appleId && !config) throw new MusicLookupError({ source: 'apple_music_unconfigured' });
+      result = appleId && config
+        ? (await appleArtistSongs(appleId, appleMusicToken(config))).slice(0, 5).map(song => ({
+          id: 'apple:' + song.id, artistId: id, kind: 'recording',
+          title: song.attributes!.name!, subtitle: song.attributes?.artistName,
+        } satisfies Music))
+        : await artistTracks(id);
+    } else if (validId && action === 'links') {
+      let direct: Links;
+      if (appleId) {
+        const config = appleMusicCredentials();
+        if (!config) throw new MusicLookupError({ source: 'apple_music_unconfigured' });
+        const catalog = await appleCatalog<{ data: (AppleArtist | AppleSong)[] }>(
+          (kind === 'artist' ? 'artists/' : 'songs/') + appleId, appleMusicToken(config),
+        );
+        const url = catalog.data[0]?.attributes?.url;
+        const approved = kind === 'artist' ? appleArtistId(url) === appleId : Boolean(trackLink('Apple Music', url));
+        direct = approved ? { 'Apple Music': url } : {};
+      } else direct = await listeningLinks(kind, id, params);
       return Response.json(direct, {
         headers: { 'Cache-Control': Object.keys(direct).length
           ? 'public, max-age=300, s-maxage=1800, stale-if-error=3600'
@@ -899,6 +1163,12 @@ export async function musicApi(request: Request): Promise<Response> {
     }
     let cacheControl = 'public, max-age=60, s-maxage=120';
     if (action === 'branch') {
+      if (!(result as Branch).picks.length) {
+        console.info(JSON.stringify({
+          event: 'music.branch_empty', action, kind, status: 200,
+          durationMs: Math.round(performance.now() - startedAt),
+        }));
+      }
       const deepCuts = (result as Branch).picks.filter(pick => pick.deepCut).length;
       cacheControl = deepCuts >= 3
         ? 'public, max-age=120, s-maxage=21600, stale-while-revalidate=86400, stale-if-error=86400'
@@ -909,12 +1179,17 @@ export async function musicApi(request: Request): Promise<Response> {
     return Response.json(result, { headers: { 'Cache-Control': cacheControl } });
   } catch (error) {
     const busy = error instanceof BusyError;
+    const status = busy ? 503 : 502;
+    console.warn(JSON.stringify({
+      event: 'music.request_failed', action, kind, status, ...failureDetails(error),
+      durationMs: Math.round(performance.now() - startedAt),
+    }));
     return Response.json(
       { error: refining
         ? (busy ? 'Refinement is busy. Give it a moment and try again.' : 'Refinement is unavailable right now.')
         : action === 'random' ? 'Random artist is temporarily unavailable. Try again in a moment.'
           : (busy ? 'The music catalog is busy. Give it a moment and try again.' : 'The music service could not load this request. Try again.') },
-      { status: busy ? 503 : 502 },
+      { status },
     );
   }
 }

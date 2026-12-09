@@ -1,11 +1,11 @@
 import type { SavedTrack } from './playlist';
+import { isMusicId } from './music';
 import { cleanTrackLinks } from './trackLinks';
 
 export const playlistLimit = 100;
 const shareKey = 'playlist';
 const maxHashLength = 24_000;
 const maxNameLength = 80;
-const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 export function sharedPlaylistFromHash(hash: string) {
   if (hash.length > maxHashLength || !hash.startsWith('#' + shareKey + '=')) return null;
@@ -19,14 +19,14 @@ export function sharedPlaylistFromHash(hash: string) {
     for (const entry of entries) {
       if (!Array.isArray(entry)) return null;
       const [rawId, title, subtitle, artistId, rawLinks] = entry;
-      if (typeof rawId !== 'string' || !uuid.test(rawId) || typeof title !== 'string' || !title.trim()
+      if (typeof rawId !== 'string' || !isMusicId(rawId) || typeof title !== 'string' || !title.trim()
         || typeof subtitle !== 'string' || typeof artistId !== 'string') return null;
       const id = rawId.toLowerCase();
       if (tracks.has(id)) continue;
       const links = cleanTrackLinks(rawLinks);
       tracks.set(id, {
         track: { id, kind: 'recording', title, subtitle: subtitle || undefined,
-          artistId: uuid.test(artistId) ? artistId : undefined },
+          artistId: isMusicId(artistId) ? artistId : undefined },
         links: Object.keys(links).length ? links : undefined,
       });
     }

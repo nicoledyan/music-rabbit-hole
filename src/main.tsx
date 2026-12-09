@@ -294,6 +294,8 @@ function App() {
   }, [matches]);
   const active = trail.at(-1);
   const trailKey = trail.map(item => item.id).join(',');
+  const priorArtistNames = trail.slice(-13, -1).filter(item => item.kind === 'artist')
+    .map(item => item.title.slice(0, 200)).join('\n');
   const artworkId = active?.kind === 'artist' ? active.id : active?.artistId;
   const cover = artwork?.id === artworkId ? artwork?.image : undefined;
   const root = map.findIndex(node => node.parent === -1 && node.music.id === trail[0]?.id && node.music.kind === trail[0]?.kind);
@@ -333,6 +335,13 @@ function App() {
     }).slice(0, 5);
   const onAlternates = showAlternates && otherPicks.length > 0;
   const shownPicks = onAlternates ? otherPicks : firstPicks;
+  const firstReason = shownPicks[0]?.reason;
+  const appleCaption = 'Similar on Apple Music';
+  let sharedReason: string | undefined;
+  if (shownPicks.length > 1 && firstReason) {
+    if (shownPicks.every(pick => pick.reason === firstReason)) sharedReason = firstReason;
+    else if (shownPicks.every(pick => pick.reason.startsWith(appleCaption + ' · '))) sharedReason = appleCaption;
+  }
   const canRefine = branch?.canRefine && available.filter(pick => pick.deepCut).length >= 3;
 
   useEffect(() => {
@@ -341,6 +350,8 @@ function App() {
     const controller = new AbortController();
     void loadMusic<Branch>({
       action: 'branch', kind: active.kind, id: active.id, omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
+      title: active.title, artist: active.kind === 'recording' ? active.subtitle ?? '' : '',
+      omitArtists: priorArtistNames,
     }, controller.signal).then(result => {
       if (controller.signal.aborted) return;
       if (branches.current.size >= 64) {
@@ -356,7 +367,7 @@ function App() {
       if (!controller.signal.aborted) setBranchError(error.message);
     });
     return () => controller.abort();
-  }, [active, trail, trailKey, branchRetry]);
+  }, [active, trail, trailKey, branchRetry, priorArtistNames]);
 
   useEffect(() => {
     if (!artworkId) return;
@@ -383,11 +394,11 @@ function App() {
     };
   }, [artworkId]);
 
-  function clearSearch() {
+  function clearSearch(keepMatches = false) {
     searchRequest.current?.abort();
     setSearchEnabled(false);
     setMatchIndex(-1);
-    setMatches(null);
+    if (!keepMatches) setMatches(null);
     setSearchError('');
     setRandomError('');
     setSearching(false);
@@ -506,7 +517,7 @@ function App() {
     const immediate = manualSearch.current;
     manualSearch.current = false;
     const key = kind + ':' + value.toLowerCase();
-    const cached = recentSearches.current.get(key);
+    const cached = immediate ? undefined : recentSearches.current.get(key);
     if (cached) {
       setMatches(cached);
       return;
@@ -516,22 +527,28 @@ function App() {
       if (controller.signal.aborted) return;
       searchRequest.current = controller;
       setSearching(true);
-      void api<Music[]>({ action: 'search', kind, q: value, prefix: '1' }, controller.signal)
+      const params: Record<string, string> = { action: 'search', kind, q: value };
+      if (!immediate) params.prefix = '1';
+      if (retried) params.fallback = '1';
+      void api<Music[]>(params, controller.signal)
         .then(result => {
           if (controller.signal.aborted) return;
-          const cache = recentSearches.current;
-          const oldest = cache.keys().next().value;
-          if (cache.size >= 40 && oldest !== undefined) cache.delete(oldest);
-          if (result.length) cache.set(key, result);
+          if (!immediate && result.length) {
+            const cache = recentSearches.current;
+            const oldest = cache.keys().next().value;
+            if (cache.size >= 40 && oldest !== undefined) cache.delete(oldest);
+            cache.set(key, result);
+          }
           setMatches(result);
+          setMatchIndex(-1);
           setSearching(false);
         }).catch(error => {
           if (controller.signal.aborted) return;
-          if (!retried && (error.status === 503 || error.status === 502)) {
+          if (immediate && !retried && (error.status === 503 || error.status === 502)) {
             retry = window.setTimeout(() => lookup(true), 1100);
             return;
           }
-          setSearchError(error.message);
+          if (immediate) setSearchError(error.message);
           setSearching(false);
         });
     }
@@ -549,7 +566,7 @@ function App() {
       navigate([matches[matchIndex]]);
       return;
     }
-    clearSearch();
+    clearSearch(query.trim().length >= 2);
     if (query.trim().length < 2) {
       setSearchError('Enter at least two characters.');
       return;
@@ -606,6 +623,7 @@ function App() {
       const result = await api<Refinement>({
         action: 'refine', kind: active.kind, id: active.id, title: active.title,
         artist: active.kind === 'recording' ? active.subtitle ?? '' : '',
+        omitArtists: priorArtistNames,
         omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
       }, controller.signal, 'POST');
       if (controller.signal.aborted) return;
@@ -682,7 +700,12 @@ function App() {
               aria-activedescendant={matches?.[matchIndex] ? 'music-match-' + matchIndex : undefined}
               aria-label={kind === 'artist' ? 'Artist name' : 'Song title'} value={query} maxLength={100}
               placeholder={kind === 'artist' ? 'Search artists' : 'Song title or title + artist'}
-              onChange={event => { setQuery(event.target.value); clearSearch(); setSearchEnabled(true); }}
+              onChange={event => {
+                const value = event.target.value;
+                setQuery(value);
+                clearSearch(value.trim().length >= 2 && Boolean(matches?.length));
+                setSearchEnabled(true);
+              }}
               onKeyDown={event => {
                 if (event.key === 'Escape') clearSearch();
                 if (!matches?.length) return;
@@ -777,6 +800,7 @@ function App() {
         <section className="recommendations" aria-labelledby="next-title" aria-busy={!branch && !branchError}>
           <div className="results-heading">
             <h2 id="next-title" ref={resultsHeading} tabIndex={-1}>{onAlternates ? 'More from this branch' : 'Listen next'}</h2>
+            {sharedReason && <p className="pick-reason" id="shared-pick-reason">{sharedReason}</p>}
           </div>
           {branchError && <div className="result-state" role="alert">
             <p>{branchError}</p><button onClick={() => { setBranchError(''); retryBranch(value => value + 1); }}>Try again</button>
@@ -803,24 +827,29 @@ function App() {
           {branch && !branch.note && !shownPicks.length && <p className="result-state">
             {pageSize ? 'You’ve marked every pick in this branch as familiar.' : 'No related tracks found for this stop.'}
           </p>}
-          {shownPicks.length > 0 && <ul className={drawTrail ? "picks picks-arriving" : "picks"} key={trailKey}>
-            {shownPicks.map((pick, index) => <li key={pick.id} className="pick" style={{ animationDelay: index * 37 + 'ms' }}>
-              <div className="pick-copy">
-                <h3 id={'pick-title-' + pick.id}>{pick.title}</h3>
-                {pick.kind === 'recording' && pick.subtitle && <p className="pick-subtitle">{pick.subtitle}</p>}
-                <p className="pick-reason">{pick.deepCut && <span className="deep-label" title="Artist has fewer than 3,000 listeners in the data we use">Deep cut</span>}{pick.reason}</p>
+          {shownPicks.length > 0 && <ul className={drawTrail ? "picks picks-arriving" : "picks"} key={trailKey}
+            aria-describedby={sharedReason ? 'shared-pick-reason' : undefined}>
+            {shownPicks.map((pick, index) => {
+              const reason = sharedReason === pick.reason ? ''
+                : sharedReason === appleCaption ? pick.reason.slice(appleCaption.length + ' · '.length) : pick.reason;
+              return <li key={pick.id} className="pick" style={{ animationDelay: index * 37 + 'ms' }}>
+                <div className="pick-copy">
+                  <h3 id={'pick-title-' + pick.id}>{pick.title}</h3>
+                  {pick.kind === 'recording' && pick.subtitle && <p className="pick-subtitle">{pick.subtitle}</p>}
+                  {(pick.deepCut || reason) && <p className="pick-reason">{pick.deepCut && <span className="deep-label" title="Artist has fewer than 3,000 listeners in the data we use">Deep cut</span>}{reason}</p>}
 
-              </div>
-              <div className="pick-actions">
-                {listenActions(pick)}
-                <button className="deeper" aria-label={'Go deeper from ' + pick.title}
-                  onClick={event => navigate([...trail, pick], event)}>{pick.kind === 'recording' ? 'More like this track' : 'Go deeper'} <Icon type="arrow" /></button>
-                <details className="pick-menu">
-                  <summary aria-label={'More actions for ' + pick.title}><Icon type="more" /></summary>
-                  <button className="known-button" type="button" onClick={() => hidePick(pick)}>Already know</button>
-                </details>
-              </div>
-            </li>)}
+                </div>
+                <div className="pick-actions">
+                  {listenActions(pick)}
+                  <button className="deeper" aria-label={'Go deeper from ' + pick.title}
+                    onClick={event => navigate([...trail, pick], event)}>{pick.kind === 'recording' ? 'More like this track' : 'Go deeper'} <Icon type="arrow" /></button>
+                  <details className="pick-menu">
+                    <summary aria-label={'More actions for ' + pick.title}><Icon type="more" /></summary>
+                    <button className="known-button" type="button" onClick={() => hidePick(pick)}>Already know</button>
+                  </details>
+                </div>
+              </li>;
+            })}
           </ul>}
           <div className="result-actions">
           {!!otherPicks.length && <button className="more-picks" onClick={() => {

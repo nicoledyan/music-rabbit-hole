@@ -4,7 +4,7 @@ import { SpotifyFrame } from './spotifyFrame';
 import { YouTubeQueueFrame } from './youtubeQueue';
 import { PlaylistExport } from './playlistExport';
 import { Fragment, useEffect, useRef, useState } from 'react';
-import type { Links, Music, Service } from './music';
+import { isMusicId, type Links, type Music, type Service } from './music';
 import { Icon } from './icon';
 import { Rabbit } from './rabbit';
 import { cleanTrackLinks, embedFor, services } from './trackLinks';
@@ -26,10 +26,10 @@ export function readPlaylist(): SavedTrack[] {
     for (const entry of stored.slice(0, playlistLimit)) {
       const track = entry?.track;
       if (track?.kind !== 'recording' || typeof track.title !== 'string' || !track.title
-        || typeof track.id !== 'string' || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(track.id)) continue;
+        || typeof track.id !== 'string' || !isMusicId(track.id)) continue;
       unique.set(track.id, {
         track: { id: track.id, kind: 'recording', title: track.title, subtitle: typeof track.subtitle === 'string' ? track.subtitle : undefined,
-          artistId: typeof track.artistId === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(track.artistId)
+          artistId: typeof track.artistId === 'string' && isMusicId(track.artistId)
             ? track.artistId : undefined },
         links: entry.links === undefined ? undefined : cleanTrackLinks(entry.links),
       });
