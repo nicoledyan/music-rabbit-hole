@@ -228,7 +228,7 @@ export function PlaylistDialog({ view, saved: localSaved, saveCopy, openRequest,
 
   useEffect(() => {
     if (view.kind === 'track') {
-      storedLinks.current = undefined;
+      storedLinks.current = view.track.links;
       setPlaying(view.track);
     }
   }, [view]);
@@ -241,7 +241,7 @@ export function PlaylistDialog({ view, saved: localSaved, saveCopy, openRequest,
     void loadArtist(artist, controller.signal).then(result => {
       if (!controller.signal.aborted) {
         setSongs(result);
-        storedLinks.current = undefined;
+        storedLinks.current = result[0]?.links;
         setPlaying(result[0] ?? null);
       }
     }).catch(() => {
@@ -308,7 +308,7 @@ export function PlaylistDialog({ view, saved: localSaved, saveCopy, openRequest,
 
   function selectTrack(track: Music, focus = true) {
     if (playing?.id !== track.id) {
-      storedLinks.current = saved.find(item => item.track.id === track.id)?.links;
+      storedLinks.current = track.links ?? saved.find(item => item.track.id === track.id)?.links;
       setPlayLinks(null);
       setEmbed(null);
       setPlayError(false);
@@ -413,7 +413,7 @@ export function PlaylistDialog({ view, saved: localSaved, saveCopy, openRequest,
     {!mini && !showingExport && shared && <p className="playlist-share-status" role="status">{shareStatus}</p>}
     {artist && (trackError
       ? <p role="alert">Couldn’t load tracks. <button onClick={() => setTrackRetry(value => value + 1)}>Try again</button></p>
-      : !songs ? <p className="playlist-loading" role="status"><Rabbit hopping /> Finding tracks…</p> : !songs.length && <p>No tracks found for this artist.</p>)}
+      : !songs ? <p className="playlist-loading" role="status"><Rabbit hopping /> Finding tracks…</p> : !songs.length && <p>No playable tracks found for this artist.</p>)}
     {ownQueue && saved.length > 0 && <div id="queue-export" hidden={!showingExport}>
       <PlaylistExport key={JSON.stringify(saved.map(item => item.track.id))} saved={saved}
         resolveLinks={async track => {

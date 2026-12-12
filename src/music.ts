@@ -5,9 +5,10 @@ export type Music = {
   title: string;
   subtitle?: string;
   artistId?: string;
+  links?: Links;
 };
 export type Pick = Music & { listeners: number | null; reason: string; deepCut: boolean };
-export type Branch = { picks: Pick[]; alternates?: Pick[]; note?: string; canRefine?: boolean };
+export type Branch = { requestId?: string; resolvedArtistId?: string; picks: Pick[]; alternates?: Pick[]; note?: string; canRefine?: boolean };
 export type Refinement = { ids: string[] };
 export type Service = 'Spotify' | 'Apple Music' | 'YouTube' | 'SoundCloud';
 export type Links = Partial<Record<Service, string>>;

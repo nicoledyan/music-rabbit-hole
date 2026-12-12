@@ -1,3 +1,4 @@
+import { discoveryId, saveArtistMatch } from './artistCache';
 import { Analytics, type BeforeSendEvent } from '@vercel/analytics/react';
 import { sharedPlaylistFromHash } from './playlistShare';
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
@@ -219,7 +220,7 @@ function App() {
         <Icon type="headphones" /> Listen
       </button>
       {music.kind === 'recording' && <SaveTrackButton track={music} saved={isSaved}
-        full={saved.length >= playlistLimit} save={() => saveTrack(music)} />}
+        full={saved.length >= playlistLimit} save={() => saveTrack(music, music.links)} />}
     </div>;
   }
 
@@ -348,12 +349,15 @@ function App() {
     const cached = branches.current.get(trailKey);
     if (!active || cached) return;
     const controller = new AbortController();
-    void loadMusic<Branch>({
-      action: 'branch', kind: active.kind, id: active.id, omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
+    let retry: number | undefined;
+    const request = (id: string) => loadMusic<Branch>({
+      action: 'branch', kind: active.kind, id, omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
       title: active.title, artist: active.kind === 'recording' ? active.subtitle ?? '' : '',
       omitArtists: priorArtistNames,
-    }, controller.signal).then(result => {
+    }, controller.signal).then(result => ({ ...result, requestId: id }));
+    const show = (result: Branch) => {
       if (controller.signal.aborted) return;
+      saveArtistMatch(active, result.resolvedArtistId);
       if (branches.current.size >= 64) {
         const oldest = branches.current.keys().next().value;
         if (oldest) {
@@ -363,10 +367,27 @@ function App() {
       }
       if (result.picks.some(pick => pick.deepCut)) branches.current.set(trailKey, result);
       setBranch(result);
+    };
+    const id = discoveryId(active);
+    void request(id).catch(error => {
+      if (controller.signal.aborted || id === active.id) throw error;
+      return request(active.id);
+    }).then(result => {
+      show(result);
+      if (controller.signal.aborted || active.kind !== 'artist' || result.picks.some(pick => pick.deepCut)) return;
+      // Wait out the server's ten-second empty-result cache. Keep the first page on failure.
+      retry = window.setTimeout(() => {
+        void request(discoveryId(active)).then(next => {
+          if (next.picks.some(pick => pick.deepCut)) show(next);
+        }).catch(() => {});
+      }, 12000);
     }).catch(error => {
       if (!controller.signal.aborted) setBranchError(error.message);
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.clearTimeout(retry);
+    };
   }, [active, trail, trailKey, branchRetry, priorArtistNames]);
 
   useEffect(() => {
@@ -621,7 +642,7 @@ function App() {
     setRefinementMessage('');
     try {
       const result = await api<Refinement>({
-        action: 'refine', kind: active.kind, id: active.id, title: active.title,
+        action: 'refine', kind: active.kind, id: branch?.requestId ?? active.id, title: active.title,
         artist: active.kind === 'recording' ? active.subtitle ?? '' : '',
         omitArtists: priorArtistNames,
         omit: [...new Set(trail.slice(-13, -1).map(item => item.id))].sort().join(','),
@@ -891,7 +912,7 @@ function App() {
         </div>}
         <details className="credits">
           <summary>Credits</summary>
-          <p>Music catalog data from <a href="https://musicbrainz.org/">MusicBrainz</a>.
+          <p>Music catalog data from <a href="https://musicbrainz.org/">MusicBrainz</a>. Artist IDs from <a href="https://www.wikidata.org/">Wikidata</a>.
             Supplementary data is licensed under <a href="https://creativecommons.org/licenses/by-nc-sa/3.0/">CC BY-NC-SA 3.0</a>.</p>
         </details>
       </footer>

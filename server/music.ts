@@ -1,3 +1,4 @@
+import { wikidataArtists } from './artistMapping.js';
 import { trackLink } from '../src/trackLinks.js';
 import { appleCatalogId, isMusicId } from '../src/music.js';
 import type { ArtistArtwork, Branch, Kind, Links, Music, Pick, Refinement, Service } from '../src/music';
@@ -122,6 +123,10 @@ function songWords(value: string) {
   return value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
+function songKey(title: string, artist = '') {
+  return JSON.stringify([title, artist].map(value => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ')));
+}
+
 const recordingVariant = /\b(?:live(?: at| in| from)?|acoustic|demo|karaoke|instrumental|remix|rehearsal|radio edit|alternate take)\b/i;
 
 async function searchSongs(literal: string, tokens: string[], prefix: boolean): Promise<Music[]> {
@@ -161,14 +166,11 @@ async function searchSongs(literal: string, tokens: string[], prefix: boolean): 
     const combinations = [title + ' ' + artistKey, artistKey + ' ' + title];
     const fit = combinations.includes(entered) ? 4 : entered === title ? 3
       : prefix && (title.startsWith(entered) || combinations.some(value => value.startsWith(entered))) ? 2 : 1;
-    const baseTitle = songWords(song.title.replace(/\s*[(\[]([^()[\]]+)[)\]]$/, (suffix, label) =>
-      recordingVariant.test(label) ? '' : suffix,
-    )).join(' ');
     return {
       music: { id: song.id, kind: 'recording' as const, title: song.title,
         subtitle: wantsVersion && variant && version ? [artist, version].filter(Boolean).join(' · ') : artist,
         artistId: credits[0]?.artist.id },
-      key: JSON.stringify([baseTitle, artistKey, wantsVersion ? version : '']),
+      key: songKey(song.title, wantsVersion && variant && version ? artist + ' · ' + version : artist),
       fit, variant, releaseCount: song.releases?.length ?? 0,
     };
   });
@@ -186,7 +188,7 @@ async function searchSongs(literal: string, tokens: string[], prefix: boolean): 
 async function search(query: string, kind: Kind, prefix: boolean): Promise<Music[]> {
   const literal = query.replace(/["\\]/g, ' ');
   const tokens = songWords(literal).slice(0, 12);
-  if (kind === 'recording') return searchSongs(literal, tokens, prefix);
+  if (kind === 'recording') return playableArtistTracks(await searchSongs(literal, tokens, prefix), 8);
   const tail = tokens.at(-1);
   const lookupQuery = prefix && tail
     ? tokens.join(' ') + (tail.length >= 2 ? '*' : '')
@@ -674,6 +676,26 @@ type TopRecording = {
 };
 
 async function artistTracks(artistId: string): Promise<Music[]> {
+  const appleConfig = appleMusicCredentials();
+  if (appleConfig) {
+    const token = appleMusicToken(appleConfig);
+    try {
+      const seed = await appleSeedArtist('artist', artistId, '', token);
+      if (seed) {
+        const songs = await appleArtistSongs(seed.id, token);
+        const playable = songs.slice(0, 5).flatMap(song => {
+          const attributes = song.attributes;
+          if (!attributes?.name || !attributes.url || !attributes.playParams?.id) return [];
+          return [{ id: 'apple:' + song.id, kind: 'recording' as const, title: attributes.name,
+            subtitle: attributes.artistName ?? seed.name, artistId, links: { 'Apple Music': attributes.url } }];
+        });
+        if (playable.length) return playable;
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({ event: 'music.apple_artist_tracks_failed', ...failureDetails(error) }));
+    }
+  }
+
   const unique = new Map<string, Music>();
   function add(id: string, title: string, subtitle: string) {
     if (!idPattern.test(id) || !title) return;
@@ -704,19 +726,19 @@ async function artistTracks(artistId: string): Promise<Music[]> {
       const credits = song['artist-credit'] ?? [];
       if (!credits.some(credit => credit.artist.id === artistId)) continue;
       add(song.id, song.title, credits.map(credit => credit.name || credit.artist.name).join(' & '));
-      if (unique.size === 5) break;
+      if (unique.size === 20) break;
     }
   }
 
   if (first.source === 'catalog' && 'value' in first.result) {
     addCatalog(first.result.value);
-    if (unique.size === 5) return [...unique.values()];
+    if (unique.size === 20) return playableArtistTracks([...unique.values()]);
   }
   const popular = first.source === 'top' ? first : await top;
   for (const track of ('value' in popular ? popular.value : [])) {
     if (!track.artist_mbids?.includes(artistId)) continue;
     add(track.recording_mbid, track.recording_name, track.artist_name);
-    if (unique.size === 5) return [...unique.values()];
+    if (unique.size === 20) return playableArtistTracks([...unique.values()]);
   }
   if (first.source === 'top') {
     const catalog = await startCatalog();
@@ -725,7 +747,47 @@ async function artistTracks(artistId: string): Promise<Music[]> {
   } else if ('error' in first.result && !unique.size) {
     throw first.result.error;
   }
-  return [...unique.values()];
+  return playableArtistTracks([...unique.values()]);
+}
+
+async function playableArtistTracks(candidates: Music[], limit = 5): Promise<Music[]> {
+  const playable: Music[] = [];
+  let failure: unknown;
+  for (let index = 0; index < candidates.length && playable.length < limit; index += 2) {
+    const batch = await Promise.allSettled(candidates.slice(index, index + 2).map(resolvePlayableTrack));
+    for (const result of batch) {
+      if (result.status === 'rejected') failure ??= result.reason;
+      else if (result.value) playable.push(result.value);
+    }
+  }
+  // Preserve partial matches, but let the fallback handle a failed lookup.
+  if (!playable.length && failure) throw failure;
+  return playable.slice(0, limit);
+}
+
+async function resolvePlayableTrack(track: Music): Promise<Music | undefined> {
+  const links = await remember('playable-track:' + track.id, () => listeningLinks('recording', track.id,
+    new URLSearchParams({ title: track.title, artist: track.subtitle ?? '' })));
+  const playable = Object.entries(links).some(([service, direct]) =>
+    Boolean(direct && trackLink(service as Service, direct)));
+  return playable ? { ...track, links } : undefined;
+}
+
+async function playableRecordingBranch(branch: Branch): Promise<Branch> {
+  async function filter(picks: Pick[] = []) {
+    const output: Pick[] = [];
+    for (let index = 0; index < picks.length; index += 2) {
+      const batch = await Promise.all(picks.slice(index, index + 2).map(async pick => {
+        if (pick.kind !== 'recording') return pick;
+        return resolvePlayableTrack(pick).catch(() => undefined);
+      }));
+      output.push(...batch.filter((pick): pick is Pick => Boolean(pick)));
+    }
+    return output;
+  }
+  const picks = await filter(branch.picks);
+  const alternates = await filter(branch.alternates);
+  return { ...branch, picks, ...(branch.alternates ? { alternates } : {}) };
 }
 
 
@@ -906,9 +968,9 @@ async function appleArtistSongs(id: string, token: string) {
     && song.attributes.playParams?.id && trackLink('Apple Music', song.attributes.url));
 }
 
-async function searchWithFallback(query: string, kind: Kind): Promise<Music[]> {
+async function searchWithFallback(query: string, kind: Kind, prefix: boolean): Promise<Music[]> {
   try {
-    return await search(query, kind, false);
+    return await search(query, kind, prefix);
   } catch (primaryError) {
     const config = appleMusicCredentials();
     if (!config) throw primaryError;
@@ -917,13 +979,23 @@ async function searchWithFallback(query: string, kind: Kind): Promise<Music[]> {
         'search', appleMusicToken(config), { term: query, types: kind === 'artist' ? 'artists' : 'songs', limit: '8' },
       );
       const rows = kind === 'artist' ? result.results.artists?.data : result.results.songs?.data;
+      const seenSongs = new Set<string>();
       const matches = (rows ?? []).flatMap((row): Music[] => {
         const id = 'apple:' + row.id;
         const title = row.attributes?.name;
         if (!appleCatalogId(id) || !title) return [];
         const attrs = row.attributes;
         const subtitle = attrs && 'artistName' in attrs && typeof attrs.artistName === 'string' ? attrs.artistName : undefined;
-        return [{ id, kind, title, subtitle }];
+        const appleUrl = kind === 'recording' && attrs && 'playParams' in attrs
+          && typeof attrs.playParams === 'object' && attrs.playParams !== null
+          && 'id' in attrs.playParams && attrs.playParams.id
+          ? trackLink('Apple Music', attrs.url)?.href : undefined;
+        if (kind === 'recording') {
+          const key = songKey(title, subtitle);
+          if (!appleUrl || seenSongs.has(key)) return [];
+          seenSongs.add(key);
+        }
+        return [{ id, kind, title, subtitle, ...(appleUrl ? { links: { 'Apple Music': appleUrl } } : {}) }];
       });
       if (matches.length) {
         console.info(JSON.stringify({ event: 'music.search_recovered', action: 'search', kind, ...failureDetails(primaryError) }));
@@ -934,6 +1006,12 @@ async function searchWithFallback(query: string, kind: Kind): Promise<Music[]> {
     }
     throw primaryError;
   }
+}
+
+function artistMappings(ids: string[]) {
+  return remember('wikidata:' + ids.join(','), () => wikidataArtists(ids,
+    process.env.MUSICBRAINZ_USER_AGENT || 'MusicRabbitHole/0.1 (local development)'),
+    matches => matches.size ? 86400000 : 60000).catch(() => new Map<string, string>());
 }
 
 async function matchAppleArtist(id: string, name: string, config: NonNullable<ReturnType<typeof appleMusicCredentials>>) {
@@ -977,9 +1055,22 @@ async function appleRecommendations(kind: Kind, id: string, hint: string, omit: 
     seenNames.add(artistNameKey(name));
     return [{ id, kind: 'artist', title: name, reason: 'Similar artist on Apple Music', listeners: null, deepCut: false }];
   });
+  const mappings = await artistMappings(candidates.map(pick => appleCatalogId(pick.id)!));
+  const counts = await artistAudience([...mappings.values()]);
+  const verified = candidates.flatMap(pick => {
+    const mb = mappings.get(appleCatalogId(pick.id)!);
+    if (!mb || seenIds.has(mb) || mb === primary.resolvedArtistId || mb === id) return [];
+    const listeners = counts.get(mb);
+    if (!listeners || listeners < 10 || listeners >= deepCutListenerLimit) return [];
+    seenIds.add(mb);
+    return [{ ...pick, listeners, deepCut: true }];
+  });
+  const slots = 3 - primary.picks.filter(pick => pick.deepCut).length;
+  const ordered = [...verified, ...candidates.filter(pick => !verified.some(row => row.id === pick.id))];
   const picks: Pick[] = [];
-  for (let index = 0; index < candidates.length && primary.picks.length + picks.length < 3; index += 3) {
-    const batch = candidates.slice(index, index + 3);
+  for (let index = 0; index < ordered.length && (primary.picks.length + picks.length < 3
+    || (index < verified.length && picks.length < slots)); index += 3) {
+    const batch = ordered.slice(index, index + 3);
     const tracks = await Promise.allSettled(batch.map(pick => appleArtistSongs(appleCatalogId(pick.id)!, token)));
     for (const [offset, result] of tracks.entries()) {
       if (result.status === 'fulfilled') {
@@ -990,7 +1081,7 @@ async function appleRecommendations(kind: Kind, id: string, hint: string, omit: 
       }
     }
   }
-  return picks.slice(0, 3 - primary.picks.length);
+  return picks.filter((pick, index) => pick.deepCut ? index < slots : index < 3 - primary.picks.length);
 }
 
 async function discover(kind: Kind, id: string, hint: string, omit: string[], omitArtists: string[]): Promise<Branch> {
@@ -998,7 +1089,10 @@ async function discover(kind: Kind, id: string, hint: string, omit: string[], om
   const config = appleMusicCredentials();
   let primaryId = appleId ? undefined : id;
   if (appleId && kind === 'artist' && hint && config) {
-    primaryId = await matchAppleArtist(appleId, hint, config).catch(error => {
+    primaryId = await remember('apple-match:' + appleId + ':' + artistNameKey(hint), async () => {
+      const mapped = (await artistMappings([appleId])).get(appleId);
+      return mapped ?? await matchAppleArtist(appleId, hint, config);
+    }, match => match ? 86400000 : 10000).catch(error => {
       console.warn(JSON.stringify({ event: 'music.apple_artist_match_failed', ...failureDetails(error) }));
       return undefined;
     });
@@ -1007,7 +1101,9 @@ async function discover(kind: Kind, id: string, hint: string, omit: string[], om
     ? { value: { picks: [] } as Branch }
     : await branch(kind, primaryId, omit).then(value => ({ value }), error => ({ error }));
   const primary = 'value' in original ? original.value : { picks: [] };
-  if (primary.picks.length >= 3) return primary;
+  if (appleId && primaryId) primary.resolvedArtistId = primaryId;
+  if (primary.picks.filter(pick => pick.deepCut).length >= 3
+    || (kind === 'recording' && primary.picks.length >= 3)) return playableRecordingBranch(primary);
   if (config) {
     try {
       const extras = await appleRecommendations(kind, id, hint, omit, omitArtists, primary, appleMusicToken(config));
@@ -1015,7 +1111,15 @@ async function discover(kind: Kind, id: string, hint: string, omit: string[], om
         if ('error' in original) console.warn(JSON.stringify({
           event: 'music.primary_branch_recovered', action: 'branch', kind, ...failureDetails(original.error),
         }));
-        return { ...primary, picks: [...primary.picks, ...extras], note: undefined };
+        const merged = [...primary.picks, ...extras];
+        // Preserve the existing order, moving only overflow non-deep picks to backups.
+        const overflow: Pick[] = [];
+        while (merged.length > 5) {
+          const index = merged.map(pick => pick.deepCut).lastIndexOf(false);
+          overflow.unshift(...merged.splice(index, 1));
+        }
+        return playableRecordingBranch({ ...primary, picks: merged,
+          alternates: [...overflow, ...(primary.alternates ?? [])], note: undefined });
       }
     } catch (error) {
       console.warn(JSON.stringify({ event: 'music.apple_fallback_failed', action: 'branch', kind, ...failureDetails(error) }));
@@ -1023,7 +1127,8 @@ async function discover(kind: Kind, id: string, hint: string, omit: string[], om
     }
   }
   if ('error' in original) throw original.error;
-  return appleId && !primary.picks.length ? { picks: [], note: 'No related music turned up for this branch.' } : primary;
+  return playableRecordingBranch(appleId && !primary.picks.length
+    ? { picks: [], note: 'No related music turned up for this branch.' } : primary);
 }
 
 // The chart API exposes the first thousand artists.
@@ -1103,8 +1208,8 @@ export async function musicApi(request: Request): Promise<Response> {
         return Response.json({ error: 'Enter 2 to 100 characters to search.' }, { status: 400 });
       }
       const prefix = params.get('prefix') === '1';
-      result = !prefix && params.get('fallback') === '1'
-        ? await searchWithFallback(query, kind)
+      result = kind === 'recording' || (!prefix && params.get('fallback') === '1')
+        ? await searchWithFallback(query, kind, prefix)
         : await search(query, kind, prefix);
     } else if (validId && (action === 'branch' || refining)) {
       if (refining && !process.env.GROQ_API_KEY) {
@@ -1139,6 +1244,7 @@ export async function musicApi(request: Request): Promise<Response> {
         ? (await appleArtistSongs(appleId, appleMusicToken(config))).slice(0, 5).map(song => ({
           id: 'apple:' + song.id, artistId: id, kind: 'recording',
           title: song.attributes!.name!, subtitle: song.attributes?.artistName,
+          links: { 'Apple Music': song.attributes!.url! },
         } satisfies Music))
         : await artistTracks(id);
     } else if (validId && action === 'links') {
@@ -1162,6 +1268,7 @@ export async function musicApi(request: Request): Promise<Response> {
       return Response.json({ error: 'Invalid music lookup.' }, { status: 400 });
     }
     let cacheControl = 'public, max-age=60, s-maxage=120';
+    if (action === 'search' && Array.isArray(result) && !result.length) cacheControl = 'no-store';
     if (action === 'branch') {
       if (!(result as Branch).picks.length) {
         console.info(JSON.stringify({
@@ -1189,7 +1296,7 @@ export async function musicApi(request: Request): Promise<Response> {
         ? (busy ? 'Refinement is busy. Give it a moment and try again.' : 'Refinement is unavailable right now.')
         : action === 'random' ? 'Random artist is temporarily unavailable. Try again in a moment.'
           : (busy ? 'The music catalog is busy. Give it a moment and try again.' : 'The music service could not load this request. Try again.') },
-      { status },
+      { status, headers: { 'Cache-Control': 'no-store' } },
     );
   }
 }
