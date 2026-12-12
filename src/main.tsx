@@ -892,7 +892,7 @@ function App() {
             <span className="poster-line" aria-hidden="true">something</span>{' '}
             <span className="poster-line" aria-hidden="true">you love.</span>
           </h1>
-          <p>Pick an artist or song. Follow whatever sounds worth hearing next.</p>
+          <p>Search for an artist or song and see where it takes you.</p>
           <button className="random-button" onClick={pickRandom} disabled={randomizing}>
             <Icon type="shuffle" /> {randomizing ? 'Picking an artist…' : 'Random artist'}
           </button>
